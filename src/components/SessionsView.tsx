@@ -194,7 +194,7 @@ export const SessionsView: React.FC<SessionsViewProps> = ({
 
   // Start class / attendance for a recurring item that does not have an explicit session record yet
   const handleStartRecurringClass = useCallback(
-    (item: ScheduledClassItem) => {
+    async (item: ScheduledClassItem) => {
       const isPrivate = item.isPrivate || !!item.studentId;
       const targetGroup = item.groupId ? groups.find((g) => g.id === item.groupId) : undefined;
       const itemMins = item.sortMinutes || parseTimeToMinutes(item.rawTime || item.time || '16:00');
@@ -242,7 +242,7 @@ export const SessionsView: React.FC<SessionsViewProps> = ({
       };
 
       try {
-        db.saveSession(newSession);
+        await db.saveSessionAsync(newSession);
         if (onDataChanged) onDataChanged();
         onOpenAttendanceModal(newSession);
       } catch (err: any) {
@@ -300,7 +300,7 @@ export const SessionsView: React.FC<SessionsViewProps> = ({
     [findSessionForScheduleItem, students, onOpenAttendanceModal, handleStartRecurringClass]
   );
 
-  const handleConfirmPrivateIntake = (result: PrivateClassIntakeResult) => {
+  const handleConfirmPrivateIntake = async (result: PrivateClassIntakeResult) => {
     if (!privateIntakeTarget) return;
     const { item, session: targetSession, studentId } = privateIntakeTarget;
 
@@ -362,15 +362,17 @@ export const SessionsView: React.FC<SessionsViewProps> = ({
     };
 
     try {
-      db.saveAttendanceBatch(session.id, [record]);
-      db.saveSession({
-        ...session,
-        status: 'completed',
-        sessionUnits: isHourly ? undefined : result.sessionUnits,
-        hours: isHourly ? result.hours : undefined,
-        pricePerStudent: result.pricePerStudent,
-        notes: result.notes !== undefined ? result.notes : session.notes,
-      });
+      await db.commitAttendanceAndSessionAsync(
+        {
+          ...session,
+          status: 'completed',
+          sessionUnits: isHourly ? undefined : result.sessionUnits,
+          hours: isHourly ? result.hours : undefined,
+          pricePerStudent: result.pricePerStudent,
+          notes: result.notes !== undefined ? result.notes : session.notes,
+        },
+        [record]
+      );
 
       setPrivateIntakeTarget(null);
       if (onDataChanged) onDataChanged();

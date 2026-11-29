@@ -63,9 +63,11 @@ export const AddEditGroupModal: React.FC<AddEditGroupModalProps> = ({
   const [accentColor, setAccentColor] = useState('navy');
   const [notes, setNotes] = useState('');
   const [saveError, setSaveError] = useState<string | null>(null);
+  const [isSaving, setIsSaving] = useState(false);
 
   useEffect(() => {
     setSaveError(null);
+    setIsSaving(false);
     if (editingGroup) {
       setName(editingGroup.name);
       setSubject(editingGroup.subject);
@@ -167,9 +169,9 @@ export const AddEditGroupModal: React.FC<AddEditGroupModalProps> = ({
     setScheduleTime(timeVal);
   };
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!name.trim() || !subject.trim()) return;
+    if (!name.trim() || !subject.trim() || isSaving) return;
 
     if (billingType === 'package' && (!packageSessionsCount || packageSessionsCount <= 0)) {
       return;
@@ -210,8 +212,9 @@ export const AddEditGroupModal: React.FC<AddEditGroupModalProps> = ({
     };
 
     setSaveError(null);
+    setIsSaving(true);
     try {
-      db.saveGroup(groupToSave);
+      await db.saveGroupAsync(groupToSave);
       triggerSuccessHaptic();
       onSaveComplete(groupToSave);
       onClose();
@@ -223,6 +226,8 @@ export const AddEditGroupModal: React.FC<AddEditGroupModalProps> = ({
             ? 'Failed to save group to device storage. Please free space and retry.'
             : 'تعذر حفظ المجموعة في ذاكرة الجهاز. يرجى تفريغ مساحة تخزين والمحاولة مرة أخرى.')
       );
+    } finally {
+      setIsSaving(false);
     }
   };
 
@@ -264,8 +269,9 @@ export const AddEditGroupModal: React.FC<AddEditGroupModalProps> = ({
           <button
             type="submit"
             form="add-group-form"
+            disabled={isSaving}
             onClick={() => triggerLightHaptic()}
-            className="btn-orange flex-1 cursor-pointer"
+            className="btn-orange flex-1 cursor-pointer disabled:opacity-60 disabled:cursor-wait"
           >
             <AppIcon name="check" size={16} weight="bold" />
             <span>

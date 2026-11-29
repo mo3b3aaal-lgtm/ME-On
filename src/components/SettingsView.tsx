@@ -4,6 +4,7 @@ import {
   UserAccount,
   AutoSyncFrequency,
   AutoSyncConfig,
+  SyncOutboxSummary,
   NotificationSettings,
   LessonReminderLeadMinutes,
   NotificationHistoryRetentionDays,
@@ -103,6 +104,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   // Sync state & feedback
   const [lastSyncTime, setLastSyncTime] = useState<string | null>(() => db.getLastSyncTime(currentUser?.id));
   const [autoSyncConfig, setAutoSyncConfig] = useState<AutoSyncConfig>(() => db.getAutoSyncConfig(currentUser?.id));
+  const [outboxSummary, setOutboxSummary] = useState<SyncOutboxSummary>(() => db.getOutboxSummary(currentUser?.id));
   const [networkStatus, setNetworkStatus] = useState<DetailedNetworkStatus>(() => getCachedNetworkStatus());
   const [notifSettings, setNotifSettings] = useState<NotificationSettings>(() =>
     normalizeNotificationSettings(db.getNotificationSettings(currentUser?.id))
@@ -159,9 +161,17 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     const syncSnapshot = () => {
       const nextTime = db.getLastSyncTime(currentUser?.id);
       const nextCfg = db.getAutoSyncConfig(currentUser?.id);
+      const nextOutbox = db.getOutboxSummary(currentUser?.id);
       setLastSyncTime((prev) => (prev === nextTime ? prev : nextTime));
       setAutoSyncConfig((prev) =>
         JSON.stringify(prev) === JSON.stringify(nextCfg) ? prev : nextCfg
+      );
+      setOutboxSummary((prev) =>
+        prev.pendingCount === nextOutbox.pendingCount &&
+        prev.failedCount === nextOutbox.failedCount &&
+        prev.lastServerSeq === nextOutbox.lastServerSeq
+          ? prev
+          : nextOutbox
       );
     };
 
@@ -260,8 +270,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       const res = await db.performFullSync(currentUser?.id, true);
       setLastSyncTime(db.getLastSyncTime(currentUser?.id));
       setAutoSyncConfig(db.getAutoSyncConfig(currentUser?.id));
+      setOutboxSummary(db.getOutboxSummary(currentUser?.id));
       showToast(res.message, res.success ? (res.isOffline ? 'info' : 'success') : 'error');
     } catch (err: any) {
+      setOutboxSummary(db.getOutboxSummary(currentUser?.id));
       showToast(
         isEn ? 'Sync failed, but all data is secured locally on this device.' : 'فشلت المزامنة، ولكن تم حفظ وتأمين جميع البيانات محلياً على هذا الجهاز.',
         'error'
@@ -309,7 +321,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   };
 
   // Handle Restore from user account
-  const handleRestoreFromAccount = () => {
+  const handleRestoreFromAccount = async () => {
     if (!currentUser) return;
     if (
       !confirm(
@@ -323,9 +335,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
     setIsSyncing(true);
     try {
-      const res = db.restoreAccountData(currentUser.id);
+      const res = await db.restoreAccountDataAsync(currentUser.id);
       if (res.success) {
         setLastSyncTime(db.getLastSyncTime(currentUser.id));
+        setOutboxSummary(db.getOutboxSummary(currentUser.id));
         showToast(
           isEn
             ? `${res.message} (${res.count?.students || 0} students, ${res.count?.groups || 0} groups)`
@@ -370,11 +383,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
     setIsImportingBackup(true);
     const reader = new FileReader();
-    reader.onload = (evt) => {
+    reader.onload = async (evt) => {
       try {
         const text = evt.target?.result as string;
-        const res = db.importAccountBackup(text, currentUser?.id);
+        const res = await db.importAccountBackupAsync(text, currentUser?.id);
         if (res.success) {
+          setOutboxSummary(db.getOutboxSummary(currentUser?.id));
           showToast(
             isEn
               ? 'Backup restored successfully!'
@@ -413,7 +427,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   };
 
   // Handle save profile
-  const handleSaveProfile = (e: React.FormEvent) => {
+  const handleSaveProfile = async (e: React.FormEvent) => {
     e.preventDefault();
     const updated: TeacherProfile = {
       ...teacherProfile,
@@ -422,16 +436,25 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       phone: phone.trim() || undefined,
       centerOrSchool: centerOrSchool.trim() || undefined,
     };
-    onProfileUpdated(updated);
-    setSavedSuccess(true);
-    showToast(isEn ? 'Profile updated successfully!' : 'تم حفظ بيانات المعلم بنجاح!', 'success');
-    if (savedSuccessTimerRef.current !== null) {
-      clearTimeout(savedSuccessTimerRef.current);
+    try {
+      await db.saveTeacherProfileAsync(updated, currentUser?.id);
+      onProfileUpdated(updated);
+      setSavedSuccess(true);
+      showToast(isEn ? 'Profile updated successfully!' : 'تم حفظ بيانات المعلم بنجاح!', 'success');
+      if (savedSuccessTimerRef.current !== null) {
+        clearTimeout(savedSuccessTimerRef.current);
+      }
+      savedSuccessTimerRef.current = setTimeout(() => {
+        setSavedSuccess(false);
+        savedSuccessTimerRef.current = null;
+      }, 3000);
+    } catch (err: any) {
+      showToast(
+        err?.message ||
+          (isEn ? 'Failed to save profile to device storage.' : 'تعذر حفظ بيانات المعلم في ذاكرة الجهاز.'),
+        'error'
+      );
     }
-    savedSuccessTimerRef.current = setTimeout(() => {
-      setSavedSuccess(false);
-      savedSuccessTimerRef.current = null;
-    }, 3000);
   };
 
   // Handle password change
@@ -480,7 +503,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       next.enableStudentAbsenceAlerts = patch.enableAbsenceReminders;
     }
     setNotifSettings(next);
-    db.saveNotificationSettings(next, currentUser?.id);
+    db.saveNotificationSettingsAsync(next, currentUser?.id).catch(() => {});
   };
 
   const handleRequestOsPermission = async () => {
@@ -626,7 +649,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const platformCaps = getPlatformNotificationCapabilities();
 
   // Handle reset data
-  const handleResetData = () => {
+  const handleResetData = async () => {
     if (
       confirm(
         isEn
@@ -634,14 +657,25 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           : 'هل أنت متأكد من مسح جميع البيانات (الطلاب، المجموعات، الحصص، المقبوضات) من هذا الجهاز؟'
       )
     ) {
-      db.clearAllData();
-      onDataReset();
-      showToast(isEn ? 'All data cleared successfully.' : 'تم مسح البيانات بنجاح.', 'info');
+      try {
+        await db.clearAllData();
+        setOutboxSummary(db.getOutboxSummary(currentUser?.id));
+        onDataReset();
+        showToast(isEn ? 'All data cleared successfully.' : 'تم مسح البيانات بنجاح.', 'info');
+      } catch (err: any) {
+        showToast(err?.message || (isEn ? 'Failed to clear data.' : 'تعذر مسح البيانات.'), 'error');
+      }
     }
   };
 
+  const pendingSyncCount = outboxSummary.pendingCount ?? autoSyncConfig.pendingCount ?? 0;
+  const failedSyncCount = outboxSummary.failedCount ?? autoSyncConfig.failedCount ?? 0;
+  const effectiveSyncStatus =
+    autoSyncConfig.status === 'idle' && pendingSyncCount > 0
+      ? 'saved_locally'
+      : autoSyncConfig.status;
   const syncStatus = formatSyncStatusArabic(
-    autoSyncConfig.status,
+    effectiveSyncStatus,
     networkStatus.isOnline,
     networkStatus.statusReason
   );
@@ -671,8 +705,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
         <SyncStatusPill
           isOnline={networkStatus.isOnline}
-          syncStatus={autoSyncConfig.status}
+          syncStatus={effectiveSyncStatus}
           lastSyncTime={lastSyncTime || undefined}
+          pendingCount={pendingSyncCount}
+          failedCount={failedSyncCount}
+          statusReason={networkStatus.statusReason}
           onClick={handleSyncNow}
         />
       </header>
@@ -1116,14 +1153,30 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 {showAsyncSyncSkeleton ? (
                   <SettingsSyncStatusSkeleton />
                 ) : (
-                  <p className="t-meta text-slate text-xs mt-0.5">
-                    {(autoSyncConfig.status === 'error' ||
-                      autoSyncConfig.status === 'auth_expired' ||
-                      autoSyncConfig.status === 'offline_deferred') &&
-                    autoSyncConfig.statusMessage
-                      ? autoSyncConfig.statusMessage
-                      : syncStatus.label}
-                  </p>
+                  <>
+                    <p className="t-meta text-slate text-xs mt-0.5">
+                      {(effectiveSyncStatus === 'error' ||
+                        effectiveSyncStatus === 'auth_expired' ||
+                        effectiveSyncStatus === 'offline_deferred' ||
+                        effectiveSyncStatus === 'saved_locally') &&
+                      autoSyncConfig.statusMessage
+                        ? autoSyncConfig.statusMessage
+                        : syncStatus.label}
+                    </p>
+                    <p className="text-[11px] font-semibold text-slate/85 mt-0.5">
+                      {failedSyncCount > 0
+                        ? isEn
+                          ? `${failedSyncCount} pending retry · Protected in local SQLite storage`
+                          : `${failedSyncCount} عمليات تعذر رفعها (سيتم إعادة المحاولة) · محفوظة في SQLite المحلية`
+                        : pendingSyncCount > 0
+                        ? isEn
+                          ? `${pendingSyncCount} local change(s) queued for cloud sync`
+                          : `${pendingSyncCount} تعديلات محفوظة محلياً وبانتظار المزامنة السحابية`
+                        : isEn
+                        ? 'All records secured in local SQLite database'
+                        : 'جميع السجلات مؤمنة محلياً في قاعدة بيانات SQLite الدائمة'}
+                    </p>
+                  </>
                 )}
               </div>
             </div>

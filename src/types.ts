@@ -850,7 +850,14 @@ export type ActiveTab = 'dashboard' | 'students' | 'groups' | 'sessions' | 'repo
 export type AutoSyncFrequency = 'off' | 'hourly' | 'daily' | 'weekly' | 'monthly';
 
 // حالة عملية المزامنة الحالية
-export type AutoSyncStatus = 'idle' | 'syncing' | 'success' | 'offline_deferred' | 'error' | 'auth_expired';
+export type AutoSyncStatus =
+  | 'idle'
+  | 'saved_locally'
+  | 'syncing'
+  | 'success'
+  | 'offline_deferred'
+  | 'error'
+  | 'auth_expired';
 
 // إعدادات وبيانات المزامنة التلقائية المجدولة
 export interface AutoSyncConfig {
@@ -861,7 +868,69 @@ export interface AutoSyncConfig {
   statusMessage?: string;
   autoRetryOnReconnect: boolean;
   hasPendingChanges?: boolean;
+  pendingCount?: number;
+  failedCount?: number;
+  lastServerSeq?: number;
   lastErrorCode?: string;
+}
+
+export type SyncEntityType =
+  | 'student'
+  | 'group'
+  | 'enrollment'
+  | 'session'
+  | 'attendance'
+  | 'payment'
+  | 'creditLog'
+  | 'behaviorLog'
+  | 'homeworkTest'
+  | 'homeworkAssignment'
+  | 'homeworkQuestionResult'
+  | 'teacherProfile'
+  | 'systemReset';
+
+export type SyncOutboxOpType = 'upsert' | 'delete' | 'profile' | 'reset';
+export type SyncOutboxStatus = 'pending' | 'syncing' | 'synced' | 'failed';
+
+export interface SyncOutboxOp {
+  opId: string;
+  userId: string;
+  entityType: SyncEntityType;
+  entityId: string;
+  opType: SyncOutboxOpType;
+  payloadJson: string;
+  clientTs: string;
+  localSeq: number;
+  status: SyncOutboxStatus;
+  retryCount: number;
+  nextRetryAt?: string | null;
+  lastError?: string | null;
+  lastHttpStatus?: number | null;
+  createdAt: string;
+  updatedAt: string;
+  syncedAt?: string | null;
+}
+
+export interface SyncOutboxSummary {
+  pendingCount: number;
+  failedCount: number;
+  syncingCount: number;
+  totalUnsyncedCount: number;
+  lastServerSeq: number;
+  authExpired: boolean;
+  lastError?: string | null;
+  lastAttemptAt?: string | null;
+}
+
+export interface SyncDeltaRecord {
+  entityType: SyncEntityType;
+  entityId: string;
+  serverSeq: number;
+  deleted: boolean;
+  deletedAt?: string | null;
+  clientUpdatedAt: string;
+  updatedAt: string;
+  data: any;
 }
 
 // تشخيصات تسجيل الدخول واستعادة البيانات السحابية

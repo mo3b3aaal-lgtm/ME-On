@@ -282,7 +282,7 @@ export const MultiYearCalendar: React.FC<MultiYearCalendarProps> = ({
     setSelectedMonthIdx(cell.monthIndex);
   };
 
-  const handleDeleteSession = (session: Session) => {
+  const handleDeleteSession = async (session: Session) => {
     const sessionAtt = db.getAttendance().filter((a) => a.sessionId === session.id);
     const hasRecordedAttendance = sessionAtt.length > 0;
     const warningMsg = hasRecordedAttendance
@@ -292,13 +292,13 @@ export const MultiYearCalendar: React.FC<MultiYearCalendarProps> = ({
       : (isEn ? `Are you sure you want to permanently delete class "${session.title}"?` : `هل أنت متأكد من حذف حصة "${session.title}" نهائياً؟`);
 
     if (confirm(warningMsg)) {
-      db.deleteSession(session.id);
+      await db.deleteSessionAsync(session.id);
       onSessionDeleted();
       if (onDataChanged) onDataChanged();
     }
   };
 
-  const handleStartRecurringClass = (item: DetailedDateAgendaItem) => {
+  const handleStartRecurringClass = async (item: DetailedDateAgendaItem) => {
     const targetGroup = groups.find((g) => g.id === item.groupId);
     const now = new Date().toISOString();
     const newSession: Session = {
@@ -324,7 +324,7 @@ export const MultiYearCalendar: React.FC<MultiYearCalendarProps> = ({
       updatedAt: now,
     };
 
-    db.saveSession(newSession);
+    await db.saveSessionAsync(newSession);
     if (onDataChanged) onDataChanged();
     onOpenAttendanceModal(newSession);
   };

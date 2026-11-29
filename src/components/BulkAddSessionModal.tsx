@@ -87,9 +87,9 @@ export const BulkAddSessionModal: React.FC<BulkAddSessionModalProps> = ({
     return dates;
   }, [startDate, selectedDays, weeksCount, daysOfWeek]);
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!selectedGroupId || previewDates.length === 0) return;
+    if (!selectedGroupId || previewDates.length === 0 || isSubmitting) return;
 
     setIsSubmitting(true);
     try {
@@ -116,7 +116,9 @@ export const BulkAddSessionModal: React.FC<BulkAddSessionModalProps> = ({
         };
       });
 
-      newSessions.forEach((s) => db.saveSession(s));
+      await db.runBatchAsync(() => {
+        newSessions.forEach((s) => db.saveSession(s));
+      });
       setResult({ success: true, count: newSessions.length });
       triggerSuccessHaptic();
       if (onSessionsCreated) {

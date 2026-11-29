@@ -74,9 +74,46 @@ export async function isFirestoreConnected(): Promise<boolean> {
 // -----------------------------------------------------------------------------
 // Persistent Local Store (Seamless Zero-Downtime Fallback for Cloud Run & AI Studio)
 // -----------------------------------------------------------------------------
+export interface NormalizedCloudRecord {
+  entityType: string;
+  entityId: string;
+  deleted: boolean;
+  deletedAt?: string | null;
+  clientUpdatedAt: string;
+  updatedAt: string;
+  serverSeq: number;
+  data: any | null;
+}
+
+export interface NormalizedAppliedOp {
+  opId: string;
+  entityType: string;
+  entityId: string;
+  opType: string;
+  serverSeq: number;
+  appliedAt: string;
+  clientTs: string;
+}
+
+export interface NormalizedSyncMeta {
+  serverSeq: number;
+  resetAllBefore?: string | null;
+  teacherProfile?: Record<string, any> | null;
+  migratedFromLegacyAt?: string | null;
+  updatedAt: string;
+  version?: string;
+}
+
+export interface NormalizedUserStore {
+  meta: NormalizedSyncMeta;
+  records: Record<string, NormalizedCloudRecord>;
+  appliedOps: Record<string, NormalizedAppliedOp>;
+}
+
 interface LocalDatabaseStore {
   users: Record<string, ServerUser>;
   syncPackages: Record<string, any>;
+  normalizedStores?: Record<string, NormalizedUserStore>;
 }
 
 const dataDir = path.join(process.cwd(), ".data");
@@ -89,21 +126,33 @@ function loadLocalStore(): LocalDatabaseStore {
     }
     if (fs.existsSync(storeFilePath)) {
       const content = fs.readFileSync(storeFilePath, "utf-8");
-      return JSON.parse(content);
+      const parsed = JSON.parse(content);
+      return {
+        users: parsed?.users || {},
+        syncPackages: parsed?.syncPackages || {},
+        normalizedStores: parsed?.normalizedStores || {},
+      };
     }
   } catch {}
-  return { users: {}, syncPackages: {} };
+  return { users: {}, syncPackages: {}, normalizedStores: {} };
 }
 
 const localStore = loadLocalStore();
+if (!localStore.normalizedStores) {
+  localStore.normalizedStores = {};
+}
 
 function persistLocalStore(): void {
   try {
     if (!fs.existsSync(dataDir)) {
       fs.mkdirSync(dataDir, { recursive: true });
     }
-    fs.writeFileSync(storeFilePath, JSON.stringify(localStore, null, 2), "utf-8");
-  } catch {}
+    const tmpPath = `${storeFilePath}.${process.pid}.tmp`;
+    fs.writeFileSync(tmpPath, JSON.stringify(localStore, null, 2), "utf-8");
+    fs.renameSync(tmpPath, storeFilePath);
+  } catch (err: any) {
+    console.error("[Server DB] Failed persisting local store:", err?.message || "IO_ERROR");
+  }
 }
 
 // Default pre-seeded demo teacher user
@@ -357,7 +406,10 @@ export async function authenticateUser(
         firestorePatch.password_hash = upgradedHash;
       }
       await matchedDoc.ref.set(firestorePatch, { merge: true });
-    } catch {}
+    } catch (err: any) {
+      console.error(`[Auth] Firestore login session update failed for ${userData.id}:`, err?.message || "FIRESTORE_WRITE_ERROR");
+      throw new Error("تعذر حفظ جلسة الدخول في قاعدة البيانات السحابية، يرجى المحاولة مجدداً.");
+    }
   }
 
   const { password: _dropLegacyPlain, ...sanitizedBase } = userData as any;
@@ -429,18 +481,16 @@ export async function registerUser(account: {
           .filter((h, idx, arr) => Boolean(h) && arr.indexOf(h) === idx)
           .slice(0, 25);
 
-        try {
-          await snap.docs[0].ref.set(
-            {
-              auth_token: token,
-              active_tokens: nextActiveTokens,
-              active_refresh_token_hashes: nextRefreshHashes,
-              last_login_at: now,
-              updated_at: now,
-            },
-            { merge: true }
-          );
-        } catch {}
+        await snap.docs[0].ref.set(
+          {
+            auth_token: token,
+            active_tokens: nextActiveTokens,
+            active_refresh_token_hashes: nextRefreshHashes,
+            last_login_at: now,
+            updated_at: now,
+          },
+          { merge: true }
+        );
         const updatedExisting: ServerUser = {
           ...existing,
           auth_token: token,
@@ -460,6 +510,8 @@ export async function registerUser(account: {
       if (err.message && err.message.includes("مسجل بالفعل")) {
         throw err;
       }
+      console.error("[Auth] Firestore register existing-user lookup/update error:", err?.message || "FIRESTORE_ERROR");
+      throw new Error("تعذر الوصول لقاعدة البيانات السحابية أثناء التحقق من الحساب.");
     }
   }
 
@@ -537,7 +589,10 @@ export async function registerUser(account: {
         subject: account.subject || "عام",
         centerOrSchool: account.centerOrSchool || "",
       });
-    } catch {}
+    } catch (err: any) {
+      console.error(`[Auth] Firestore user create failed for ${userId}:`, err?.message || "FIRESTORE_WRITE_ERROR");
+      throw new Error("تعذر إنشاء الحساب في قاعدة البيانات السحابية، يرجى المحاولة مجدداً.");
+    }
   }
 
   // Save in local persistent store and caches
@@ -620,7 +675,10 @@ export async function resetUserPasswordInFirestore(
         },
         { merge: true }
       );
-    } catch {}
+    } catch (err: any) {
+      console.error(`[Auth] Firestore password reset failed for ${user.id}:`, err?.message || "FIRESTORE_WRITE_ERROR");
+      throw new Error("تعذر تحديث كلمة المرور في قاعدة البيانات السحابية.");
+    }
   }
 
   // Update in local persistent store
@@ -751,7 +809,10 @@ export async function refreshSessionToken(
         },
         { merge: true }
       );
-    } catch {}
+    } catch (err: any) {
+      console.error(`[Auth] Firestore token refresh failed for ${userData.id}:`, err?.message || "FIRESTORE_WRITE_ERROR");
+      throw new Error("Firestore refresh write failed");
+    }
   }
 
   const updatedUser: ServerUser = {
@@ -839,121 +900,88 @@ export async function getUserById(userId: string): Promise<ServerUser | null> {
   return null;
 }
 
-async function readRawCloudPackageFromFirestore(userId: string): Promise<any | null> {
-  const docRef = db.collection("user_sync_stores").doc(userId);
-  const snap = await docRef.get();
-  if (!snap.exists) return null;
-  const data = snap.data();
-  if (!data) return null;
-
-  if (data.storage_encoding === "gzip_chunks" && Number(data.chunk_count) > 0) {
-    const chunksSnap = await docRef.collection("chunks").orderBy("index", "asc").get();
-    if (!chunksSnap.empty) {
-      const b64 = chunksSnap.docs.map((d) => String(d.data()?.data || "")).join("");
-      if (b64) {
-        const jsonBuf = gunzipSync(Buffer.from(b64, "base64"));
-        return JSON.parse(jsonBuf.toString("utf8"));
-      }
-    }
-  }
-
-  if (typeof data.package_gzip_b64 === "string" && data.package_gzip_b64.length > 0) {
-    const jsonBuf = gunzipSync(Buffer.from(data.package_gzip_b64, "base64"));
-    return JSON.parse(jsonBuf.toString("utf8"));
-  }
-
-  return data.package || data.data_package || null;
+export interface ServerDeletionTombstone {
+  id: string;
+  entityType:
+    | "student"
+    | "group"
+    | "enrollment"
+    | "session"
+    | "attendance"
+    | "payment"
+    | "creditLog"
+    | "homeworkAssignment"
+    | "homeworkTest"
+    | "homeworkQuestionResult"
+    | "behaviorLog"
+    | "monthlyInvoice";
+  userId: string;
+  deletedAt: string;
 }
 
-export async function getCloudDataPackage(userId: string): Promise<any | null> {
-  if (!userId) return null;
-  let rawPkg: any = null;
+export interface IncomingSyncOperation {
+  opId: string;
+  entityType: string;
+  entityId: string;
+  opType: "upsert" | "delete" | "profile" | "reset";
+  payload?: any;
+  payloadJson?: string;
+  clientTs?: string;
+  localSeq?: number;
+}
 
-  const canUseFirestore = await isFirestoreConnected();
-  if (canUseFirestore) {
-    try {
-      rawPkg = await readRawCloudPackageFromFirestore(userId);
-    } catch (err: any) {
-      console.error(`[Server Sync] Failed reading Firestore cloud package for ${userId}:`, err?.message || err);
+const ENTITY_COLLECTION_MAP: ReadonlyArray<{ entityType: string; field: string }> = [
+  { entityType: "student", field: "students" },
+  { entityType: "group", field: "groups" },
+  { entityType: "enrollment", field: "enrollments" },
+  { entityType: "session", field: "sessions" },
+  { entityType: "attendance", field: "attendance" },
+  { entityType: "payment", field: "payments" },
+  { entityType: "creditLog", field: "creditLogs" },
+  { entityType: "behaviorLog", field: "behaviorLogs" },
+  { entityType: "homeworkTest", field: "homeworkTests" },
+  { entityType: "homeworkAssignment", field: "homeworkAssignments" },
+  { entityType: "homeworkQuestionResult", field: "homeworkQuestionResults" },
+  { entityType: "monthlyInvoice", field: "monthlyInvoices" },
+];
+
+const SUPPORTED_RECORD_ENTITY_TYPES = new Set<string>([
+  ...ENTITY_COLLECTION_MAP.map((m) => m.entityType),
+  "teacherProfile",
+  "systemReset",
+]);
+
+const userSyncLocks = new Map<string, Promise<void>>();
+
+async function withUserSyncLock<T>(userId: string, task: () => Promise<T>): Promise<T> {
+  const previous = userSyncLocks.get(userId) || Promise.resolve();
+  let releaseNext!: () => void;
+  const current = new Promise<void>((resolve) => {
+    releaseNext = resolve;
+  });
+  const chained = previous.then(() => current, () => current);
+  userSyncLocks.set(userId, chained);
+  await previous.catch(() => {});
+  try {
+    return await task();
+  } finally {
+    releaseNext();
+    if (userSyncLocks.get(userId) === chained) {
+      userSyncLocks.delete(userId);
     }
   }
+}
 
-  if (!rawPkg && localStore.syncPackages[userId]) {
-    rawPkg = localStore.syncPackages[userId];
-  }
+function parseSafeTime(str?: string | null): number {
+  if (!str || typeof str !== "string") return 0;
+  const ms = new Date(str).getTime();
+  return Number.isNaN(ms) ? 0 : ms;
+}
 
-  if (!rawPkg) {
-    return null;
-  }
-
-  const parseSafeTime = (str?: string | null): number => {
-    if (!str) return 0;
-    const ms = new Date(str).getTime();
-    return Number.isNaN(ms) ? 0 : ms;
-  };
-
-  const resetTime = parseSafeTime(rawPkg.resetAllBefore);
-  const tombstoneMap = new Map<string, string>();
-  for (const t of (rawPkg.tombstones || [])) {
-    if (t && t.id && t.entityType) {
-      const key = `${t.entityType}:${t.id}`;
-      const existing = tombstoneMap.get(key);
-      if (!existing || parseSafeTime(t.deletedAt) > parseSafeTime(existing)) {
-        tombstoneMap.set(key, t.deletedAt);
-      }
-    }
-  }
-
-  const filterList = (entityType: string, list: any[] = []) => {
-    if (!Array.isArray(list)) return [];
-    return list.filter((item) => {
-      if (!item || !item.id) return false;
-      const itemTime = parseSafeTime(item.updatedAt || item.createdAt || item.recordedAt);
-      if (resetTime > 0 && itemTime > 0 && itemTime <= resetTime) {
-        return false;
-      }
-      const delTimeStr = tombstoneMap.get(`${entityType}:${item.id}`);
-      if (delTimeStr && itemTime > 0 && itemTime <= parseSafeTime(delTimeStr)) {
-        return false;
-      }
-      return true;
-    });
-  };
-
-  const sanitizedStudents = filterList('student', rawPkg.students);
-  const sanitizedGroups = filterList('group', rawPkg.groups);
-  const sanitizedEnrollments = filterList('enrollment', rawPkg.enrollments);
-  const sanitizedSessions = filterList('session', rawPkg.sessions);
-  const sanitizedAttendance = filterList('attendance', rawPkg.attendance);
-  const sanitizedPayments = filterList('payment', rawPkg.payments);
-  const sanitizedCreditLogs = filterList('creditLog', rawPkg.creditLogs);
-  const sanitizedBehaviorLogs = filterList('behaviorLog', rawPkg.behaviorLogs);
-  const sanitizedHomeworkTests = filterList('homeworkTest', rawPkg.homeworkTests);
-  const sanitizedHomeworkAssignments = filterList('homeworkAssignment', rawPkg.homeworkAssignments);
-
-  const sanitizedPkg = {
-    ...rawPkg,
-    students: sanitizedStudents,
-    groups: sanitizedGroups,
-    enrollments: sanitizedEnrollments,
-    sessions: sanitizedSessions,
-    attendance: sanitizedAttendance,
-    payments: sanitizedPayments,
-    creditLogs: sanitizedCreditLogs,
-    behaviorLogs: sanitizedBehaviorLogs,
-    homeworkTests: sanitizedHomeworkTests,
-    homeworkAssignments: sanitizedHomeworkAssignments,
-    homeworkQuestionResults: Array.isArray(rawPkg.homeworkQuestionResults) ? rawPkg.homeworkQuestionResults : [],
-    stats: {
-      totalStudents: sanitizedStudents.length,
-      totalGroups: sanitizedGroups.length,
-      totalSessions: sanitizedSessions.length,
-      totalPayments: sanitizedPayments.length,
-      totalHomeworkAssignments: sanitizedHomeworkAssignments.length,
-    },
-  };
-
-  return sanitizedPkg;
+function makeRecordDocId(entityType: string, entityId: string): string {
+  const safeType = String(entityType || "").replace(/[\/~*[\]]/g, "_");
+  const safeId = String(entityId || "").replace(/[\/~*[\]]/g, "_");
+  return `${safeType}__${safeId}`;
 }
 
 function sanitizeForFirestore(val: any): any {
@@ -974,385 +1002,1239 @@ function sanitizeForFirestore(val: any): any {
   return val;
 }
 
-async function writePackageToFirestoreSafe(
-  userId: string,
-  version: string,
-  now: string,
-  pkg: any
-): Promise<void> {
-  const syncDocRef = db.collection("user_sync_stores").doc(userId);
-  const plainJson = JSON.stringify(pkg);
-  const rawBytes = Buffer.byteLength(plainJson, "utf8");
-
-  // Keep small/medium packages as plain JSON `package` for direct inspection & backwards compatibility
-  if (rawBytes <= 750_000) {
-    const firestorePayload = {
-      user_id: userId,
-      version,
-      last_sync_time: now,
-      storage_encoding: "json",
-      package: pkg,
-      updated_at: now,
+function getOrCreateLocalNormalizedStore(userId: string): NormalizedUserStore {
+  if (!localStore.normalizedStores) {
+    localStore.normalizedStores = {};
+  }
+  if (!localStore.normalizedStores[userId]) {
+    localStore.normalizedStores[userId] = {
+      meta: {
+        serverSeq: 0,
+        resetAllBefore: null,
+        teacherProfile: null,
+        migratedFromLegacyAt: null,
+        updatedAt: new Date().toISOString(),
+        version: "2.0",
+      },
+      records: {},
+      appliedOps: {},
     };
+  }
+  return localStore.normalizedStores[userId];
+}
+
+function mergeTeacherProfiles(
+  existingProfile: Record<string, any> | null | undefined,
+  incomingProfile: Record<string, any> | null | undefined
+): Record<string, any> | null {
+  if (!incomingProfile && !existingProfile) return null;
+  const base: Record<string, any> = { ...(existingProfile || {}) };
+  if (incomingProfile && typeof incomingProfile === "object") {
+    for (const [k, v] of Object.entries(incomingProfile)) {
+      if (v !== undefined && v !== null && v !== "") {
+        base[k] = v;
+      } else if (!(k in base)) {
+        base[k] = v;
+      }
+    }
+  }
+  return sanitizeForFirestore(base);
+}
+
+function resolveUpsertMerge(
+  entityType: string,
+  existing: NormalizedCloudRecord | undefined,
+  incomingData: any,
+  incomingTsStr: string,
+  resetAllBefore?: string | null
+): { accept: boolean; data: any; clientUpdatedAt: string } {
+  const incomingTime = parseSafeTime(incomingTsStr);
+  const resetTime = parseSafeTime(resetAllBefore);
+  if (resetTime > 0 && incomingTime > 0 && incomingTime <= resetTime) {
+    return { accept: false, data: existing?.data ?? null, clientUpdatedAt: existing?.clientUpdatedAt || incomingTsStr };
+  }
+
+  if (!existing) {
+    return { accept: true, data: sanitizeForFirestore(incomingData), clientUpdatedAt: incomingTsStr };
+  }
+
+  if (existing.deleted) {
+    const delTime = parseSafeTime(existing.deletedAt || existing.updatedAt);
+    if (delTime > 0 && (incomingTime === 0 || incomingTime <= delTime)) {
+      return { accept: false, data: null, clientUpdatedAt: existing.clientUpdatedAt };
+    }
+    return { accept: true, data: sanitizeForFirestore(incomingData), clientUpdatedAt: incomingTsStr };
+  }
+
+  const existingTime = parseSafeTime(existing.clientUpdatedAt || existing.data?.updatedAt || existing.data?.recordedAt || existing.data?.createdAt || existing.updatedAt);
+  const existingData = existing.data || {};
+
+  if (existingTime > incomingTime && incomingTime > 0) {
+    // Server holds strictly newer state, EXCEPT preserve completed session upgrade
+    if (entityType === "session" && incomingData?.status === "completed" && existingData?.status !== "completed") {
+      const upgraded = sanitizeForFirestore({ ...existingData, ...incomingData, status: "completed" });
+      return { accept: true, data: upgraded, clientUpdatedAt: incomingTsStr };
+    }
+    return { accept: false, data: existingData, clientUpdatedAt: existing.clientUpdatedAt };
+  }
+
+  let mergedObj = sanitizeForFirestore({ ...existingData, ...incomingData });
+  if (entityType === "session" && existingData?.status === "completed" && incomingData?.status === "scheduled") {
+    mergedObj = { ...mergedObj, status: "completed" };
+  }
+  return { accept: true, data: mergedObj, clientUpdatedAt: incomingTsStr || existing.clientUpdatedAt };
+}
+
+function resolveDeleteMerge(
+  existing: NormalizedCloudRecord | undefined,
+  deletedAtStr: string,
+  resetAllBefore?: string | null
+): { accept: boolean; deletedAt: string } {
+  const delTime = parseSafeTime(deletedAtStr) || Date.now();
+  const resetTime = parseSafeTime(resetAllBefore);
+  if (resetTime > 0 && delTime <= resetTime) {
+    return { accept: false, deletedAt: deletedAtStr };
+  }
+  if (!existing) {
+    return { accept: true, deletedAt: deletedAtStr };
+  }
+  if (existing.deleted) {
+    const prevDel = parseSafeTime(existing.deletedAt || existing.updatedAt);
+    if (prevDel >= delTime) {
+      return { accept: false, deletedAt: existing.deletedAt || deletedAtStr };
+    }
+    return { accept: true, deletedAt: deletedAtStr };
+  }
+  const existingTime = parseSafeTime(existing.clientUpdatedAt || existing.data?.updatedAt || existing.data?.recordedAt || existing.data?.createdAt);
+  if (existingTime > delTime) {
+    return { accept: false, deletedAt: deletedAtStr };
+  }
+  return { accept: true, deletedAt: deletedAtStr };
+}
+
+function buildSeedStoreFromLegacyPackage(userId: string, rawPkg: any): NormalizedUserStore {
+  const now = new Date().toISOString();
+  const store: NormalizedUserStore = {
+    meta: {
+      serverSeq: 0,
+      resetAllBefore: rawPkg?.resetAllBefore || null,
+      teacherProfile: rawPkg?.teacherProfile ? sanitizeForFirestore(rawPkg.teacherProfile) : null,
+      migratedFromLegacyAt: now,
+      updatedAt: now,
+      version: rawPkg?.version || "2.0",
+    },
+    records: {},
+    appliedOps: {},
+  };
+
+  let seq = 0;
+  const resetTime = parseSafeTime(rawPkg?.resetAllBefore);
+
+  // 1. Seed tombstones
+  const tombstoneMap = new Map<string, string>();
+  for (const t of rawPkg?.tombstones || []) {
+    if (!t || !t.id || !t.entityType) continue;
+    const key = makeRecordDocId(t.entityType, t.id);
+    const prev = tombstoneMap.get(key);
+    if (!prev || parseSafeTime(t.deletedAt) > parseSafeTime(prev)) {
+      tombstoneMap.set(key, t.deletedAt || now);
+    }
+    seq++;
+    store.records[key] = {
+      entityType: t.entityType,
+      entityId: String(t.id),
+      deleted: true,
+      deletedAt: tombstoneMap.get(key) || now,
+      clientUpdatedAt: tombstoneMap.get(key) || now,
+      updatedAt: now,
+      serverSeq: seq,
+      data: null,
+    };
+  }
+
+  // 2. Seed all collections preserving active records while respecting tombstones & resetAllBefore
+  for (const { entityType, field } of ENTITY_COLLECTION_MAP) {
+    const list = Array.isArray(rawPkg?.[field]) ? rawPkg[field] : [];
+    for (const item of list) {
+      if (!item || !item.id) continue;
+      const itemId = String(item.id);
+      const itemTsStr = item.updatedAt || item.recordedAt || item.createdAt || now;
+      const itemTime = parseSafeTime(itemTsStr);
+      if (resetTime > 0 && itemTime > 0 && itemTime <= resetTime) {
+        continue;
+      }
+      const key = makeRecordDocId(entityType, itemId);
+      const tombTime = parseSafeTime(tombstoneMap.get(key));
+      if (tombTime > 0 && (itemTime === 0 || itemTime <= tombTime)) {
+        continue;
+      }
+      seq++;
+      store.records[key] = {
+        entityType,
+        entityId: itemId,
+        deleted: false,
+        deletedAt: null,
+        clientUpdatedAt: itemTsStr,
+        updatedAt: now,
+        serverSeq: seq,
+        data: sanitizeForFirestore({ ...item, userId }),
+      };
+    }
+  }
+
+  if (store.meta.teacherProfile) {
+    seq++;
+    store.records[makeRecordDocId("teacherProfile", "profile")] = {
+      entityType: "teacherProfile",
+      entityId: "profile",
+      deleted: false,
+      deletedAt: null,
+      clientUpdatedAt: now,
+      updatedAt: now,
+      serverSeq: seq,
+      data: store.meta.teacherProfile,
+    };
+  }
+
+  store.meta.serverSeq = seq;
+  return store;
+}
+
+async function readRawCloudPackageFromFirestore(userId: string): Promise<any | null> {
+  const docRef = db.collection("user_sync_stores").doc(userId);
+  const snap = await docRef.get();
+  if (!snap.exists) return null;
+  const data = snap.data();
+  if (!data) return null;
+
+  if (data.storage_encoding === "gzip_chunks" && Number(data.chunk_count) > 0) {
+    const chunksSnap = await docRef.collection("chunks").get();
+    if (chunksSnap.empty) {
+      throw new Error(`Missing chunk subcollection for ${userId} (expected ${data.chunk_count} chunks)`);
+    }
+    const targetGen = typeof data.chunk_gen === "string" && data.chunk_gen.length > 0 ? data.chunk_gen : null;
+    const matchingDocs = targetGen
+      ? chunksSnap.docs.filter((d) => d.data()?.gen === targetGen)
+      : chunksSnap.docs.filter((d) => !d.data()?.gen);
+    const docsToAssemble = targetGen
+      ? matchingDocs
+      : matchingDocs.length > 0
+      ? matchingDocs
+      : chunksSnap.docs;
+    const sortedDocs = docsToAssemble
+      .slice()
+      .sort((a, b) => Number(a.data()?.index ?? 0) - Number(b.data()?.index ?? 0));
+    if (sortedDocs.length < Number(data.chunk_count)) {
+      throw new Error(`Incomplete chunk snapshot for ${userId}: found ${sortedDocs.length}/${data.chunk_count}`);
+    }
+    const b64 = sortedDocs
+      .slice(0, Number(data.chunk_count))
+      .map((d) => String(d.data()?.data || ""))
+      .join("");
+    if (b64) {
+      const jsonBuf = gunzipSync(Buffer.from(b64, "base64"));
+      return JSON.parse(jsonBuf.toString("utf8"));
+    }
+  }
+
+  if (typeof data.package_gzip_b64 === "string" && data.package_gzip_b64.length > 0) {
+    const jsonBuf = gunzipSync(Buffer.from(data.package_gzip_b64, "base64"));
+    return JSON.parse(jsonBuf.toString("utf8"));
+  }
+
+  return data.package || data.data_package || null;
+}
+
+function reconstructPackageFromNormalizedStore(userId: string, store: NormalizedUserStore): any {
+  const lists: Record<string, any[]> = {};
+  for (const { field } of ENTITY_COLLECTION_MAP) {
+    lists[field] = [];
+  }
+  const tombstones: ServerDeletionTombstone[] = [];
+  const resetTime = parseSafeTime(store.meta.resetAllBefore);
+
+  for (const rec of Object.values(store.records)) {
+    if (!rec || !rec.entityType || !rec.entityId) continue;
+    if (rec.entityType === "teacherProfile" || rec.entityType === "systemReset") {
+      continue;
+    }
+    if (rec.deleted) {
+      tombstones.push({
+        id: rec.entityId,
+        entityType: rec.entityType as any,
+        userId,
+        deletedAt: rec.deletedAt || rec.updatedAt,
+      });
+      continue;
+    }
+    if (!rec.data) continue;
+    const itemTime = parseSafeTime(rec.data.updatedAt || rec.data.recordedAt || rec.data.createdAt || rec.clientUpdatedAt);
+    if (resetTime > 0 && itemTime > 0 && itemTime <= resetTime) {
+      continue;
+    }
+    const mapping = ENTITY_COLLECTION_MAP.find((m) => m.entityType === rec.entityType);
+    if (mapping) {
+      lists[mapping.field].push(rec.data);
+    }
+  }
+
+  return {
+    version: store.meta.version || "2.0",
+    userId,
+    serverSeq: store.meta.serverSeq || 0,
+    lastSyncTime: store.meta.updatedAt || new Date().toISOString(),
+    students: lists.students,
+    groups: lists.groups,
+    enrollments: lists.enrollments,
+    sessions: lists.sessions,
+    attendance: lists.attendance,
+    payments: lists.payments,
+    creditLogs: lists.creditLogs,
+    behaviorLogs: lists.behaviorLogs,
+    homeworkTests: lists.homeworkTests,
+    homeworkAssignments: lists.homeworkAssignments,
+    homeworkQuestionResults: lists.homeworkQuestionResults,
+    monthlyInvoices: lists.monthlyInvoices,
+    teacherProfile: store.meta.teacherProfile || null,
+    tombstones,
+    resetAllBefore: store.meta.resetAllBefore || undefined,
+    stats: {
+      totalStudents: lists.students.length,
+      totalGroups: lists.groups.length,
+      totalSessions: lists.sessions.length,
+      totalPayments: lists.payments.length,
+      totalHomeworkAssignments: lists.homeworkAssignments.length,
+    },
+  };
+}
+
+async function writeRecordsBatchToFirestore(
+  userId: string,
+  records: NormalizedCloudRecord[],
+  meta: NormalizedSyncMeta
+): Promise<void> {
+  const userRef = db.collection("users").doc(userId);
+  const recordsColl = userRef.collection("records");
+  const BATCH_SIZE = 380;
+
+  for (let i = 0; i < records.length; i += BATCH_SIZE) {
+    const slice = records.slice(i, i + BATCH_SIZE);
+    const batch = db.batch();
+    for (const rec of slice) {
+      const docRef = recordsColl.doc(makeRecordDocId(rec.entityType, rec.entityId));
+      batch.set(docRef, sanitizeForFirestore(rec));
+    }
+    await batch.commit();
+  }
+
+  await userRef.collection("sync_state").doc("meta").set(sanitizeForFirestore(meta), { merge: true });
+}
+
+/**
+ * Ensures the normalized per-record collection (`users/{userId}/records` + `sync_state/meta`)
+ * has been non-destructively hydrated from any legacy `user_sync_stores/{userId}` snapshot.
+ */
+async function ensureNormalizedStoreReady(userId: string): Promise<{ canUseFirestore: boolean; hasAnyState: boolean }> {
+  const canUseFirestore = await isFirestoreConnected();
+
+  if (canUseFirestore) {
+    const userRef = db.collection("users").doc(userId);
+    const metaRef = userRef.collection("sync_state").doc("meta");
+    const metaSnap = await metaRef.get();
+
+    if (metaSnap.exists) {
+      const metaData = metaSnap.data() as NormalizedSyncMeta;
+      if (metaData.migratedFromLegacyAt || Number(metaData.serverSeq || 0) > 0 || metaData.resetAllBefore) {
+        return { canUseFirestore: true, hasAnyState: true };
+      }
+    }
+
+    // Check if records collection already contains records from an earlier write
+    const existingRecSnap = await userRef.collection("records").limit(1).get();
+    if (!existingRecSnap.empty) {
+      const now = new Date().toISOString();
+      await metaRef.set(
+        {
+          migratedFromLegacyAt: now,
+          updatedAt: now,
+        },
+        { merge: true }
+      );
+      return { canUseFirestore: true, hasAnyState: true };
+    }
+
+    // Attempt non-destructive migration from legacy `user_sync_stores/{userId}` or local `syncPackages[userId]`
+    let legacyPkg: any = null;
     try {
-      await syncDocRef.set(firestorePayload, { merge: false });
-      syncDocRef.collection("chunks").get().then((snap) => {
-        if (!snap.empty) {
-          const b = db.batch();
-          snap.docs.forEach((d) => b.delete(d.ref));
-          b.commit().catch(() => {});
-        }
-      }).catch(() => {});
-      return;
+      legacyPkg = await readRawCloudPackageFromFirestore(userId);
     } catch (err: any) {
-      const msg = String(err?.message || err || "");
-      // If protobuf/overhead still pushed plain JSON near 1 MiB, fall through to gzip encoding
-      if (!msg.includes("maximum allowed size") && !msg.includes("INVALID_ARGUMENT")) {
-        console.error(`[Server Sync] CRITICAL Firestore save failure for ${userId} (${rawBytes} bytes):`, msg);
-        throw new Error(`Firestore sync write failed (${msg || "unknown error"})`);
+      console.error(`[Server Sync] Failed inspecting legacy cloud package for ${userId}:`, err?.message || err);
+    }
+    if (!legacyPkg && localStore.syncPackages[userId]) {
+      legacyPkg = localStore.syncPackages[userId];
+    }
+
+    if (legacyPkg) {
+      const seeded = buildSeedStoreFromLegacyPackage(userId, legacyPkg);
+      await writeRecordsBatchToFirestore(userId, Object.values(seeded.records), seeded.meta);
+      if (!localStore.normalizedStores) localStore.normalizedStores = {};
+      localStore.normalizedStores[userId] = seeded;
+      persistLocalStore();
+      return { canUseFirestore: true, hasAnyState: true };
+    }
+
+    return { canUseFirestore: true, hasAnyState: false };
+  }
+
+  // Offline / local fallback store check
+  const existingLocalNorm = localStore.normalizedStores?.[userId];
+  if (existingLocalNorm && (existingLocalNorm.meta.migratedFromLegacyAt || existingLocalNorm.meta.serverSeq > 0 || Object.keys(existingLocalNorm.records).length > 0)) {
+    return { canUseFirestore: false, hasAnyState: true };
+  }
+
+  if (localStore.syncPackages[userId]) {
+    const seeded = buildSeedStoreFromLegacyPackage(userId, localStore.syncPackages[userId]);
+    if (!localStore.normalizedStores) localStore.normalizedStores = {};
+    localStore.normalizedStores[userId] = seeded;
+    persistLocalStore();
+    return { canUseFirestore: false, hasAnyState: true };
+  }
+
+  return { canUseFirestore: false, hasAnyState: false };
+}
+
+async function readAllNormalizedFromFirestore(userId: string): Promise<NormalizedUserStore | null> {
+  const userRef = db.collection("users").doc(userId);
+  const [metaSnap, recordsSnap] = await Promise.all([
+    userRef.collection("sync_state").doc("meta").get(),
+    userRef.collection("records").get(),
+  ]);
+
+  if (!metaSnap.exists && recordsSnap.empty) {
+    return null;
+  }
+
+  const metaData = metaSnap.exists ? (metaSnap.data() as NormalizedSyncMeta) : null;
+  const records: Record<string, NormalizedCloudRecord> = {};
+  let maxSeq = Number(metaData?.serverSeq || 0);
+
+  for (const docSnap of recordsSnap.docs) {
+    const rec = docSnap.data() as NormalizedCloudRecord;
+    if (rec && rec.entityType && rec.entityId) {
+      records[docSnap.id] = rec;
+      if (Number(rec.serverSeq || 0) > maxSeq) {
+        maxSeq = Number(rec.serverSeq || 0);
       }
     }
   }
 
-  // Compress large packages via gzip -> base64 (typically 6x-10x smaller)
-  const compressedB64 = gzipSync(Buffer.from(plainJson, "utf8"), { level: 6 }).toString("base64");
-  if (compressedB64.length <= 850_000) {
-    const compressedPayload = {
-      user_id: userId,
-      version,
-      last_sync_time: now,
-      storage_encoding: "gzip_base64",
-      package_gzip_b64: compressedB64,
-      raw_bytes: rawBytes,
-      stats: pkg.stats || null,
-      updated_at: now,
-    };
-    try {
-      await syncDocRef.set(compressedPayload, { merge: false });
-      syncDocRef.collection("chunks").get().then((snap) => {
-        if (!snap.empty) {
-          const b = db.batch();
-          snap.docs.forEach((d) => b.delete(d.ref));
-          b.commit().catch(() => {});
+  const normalized: NormalizedUserStore = {
+    meta: {
+      serverSeq: maxSeq,
+      resetAllBefore: metaData?.resetAllBefore ?? null,
+      teacherProfile: metaData?.teacherProfile ?? null,
+      migratedFromLegacyAt: metaData?.migratedFromLegacyAt ?? null,
+      updatedAt: metaData?.updatedAt || new Date().toISOString(),
+      version: metaData?.version || "2.0",
+    },
+    records,
+    appliedOps: localStore.normalizedStores?.[userId]?.appliedOps || {},
+  };
+
+  if (!localStore.normalizedStores) localStore.normalizedStores = {};
+  localStore.normalizedStores[userId] = normalized;
+  return normalized;
+}
+
+export async function applySyncOperations(
+  userId: string,
+  ops: IncomingSyncOperation[],
+  sinceSeq = 0
+): Promise<{
+  ackedOpIds: string[];
+  rejectedOps: Array<{ opId: string; error: string }>;
+  serverSeq: number;
+  deltaRecords: NormalizedCloudRecord[];
+}> {
+  if (!userId) {
+    throw new Error("Missing authenticated userId");
+  }
+  if (!Array.isArray(ops)) {
+    throw new Error("Invalid ops payload: expected an array");
+  }
+
+  return withUserSyncLock(userId, async () => {
+    const { canUseFirestore } = await ensureNormalizedStoreReady(userId);
+    const ackedOpIds: string[] = [];
+    const rejectedOps: Array<{ opId: string; error: string }> = [];
+    const now = new Date().toISOString();
+
+    const parsedOps: Array<{
+      op: IncomingSyncOperation;
+      payload: any;
+      valid: boolean;
+      error?: string;
+    }> = ops.map((op) => {
+      if (!op || !op.opId || !op.entityType || !op.entityId || !op.opType) {
+        return { op, payload: null, valid: false, error: "Malformed operation fields" };
+      }
+      if (!SUPPORTED_RECORD_ENTITY_TYPES.has(op.entityType)) {
+        return { op, payload: null, valid: false, error: `Unsupported entityType: ${op.entityType}` };
+      }
+      let payload = op.payload;
+      if (payload === undefined && typeof op.payloadJson === "string") {
+        try {
+          payload = JSON.parse(op.payloadJson);
+        } catch {
+          return { op, payload: null, valid: false, error: "Malformed payloadJson" };
         }
-      }).catch(() => {});
-      return;
-    } catch (err: any) {
-      console.error(`[Server Sync] CRITICAL Firestore gzip write failure for ${userId} (${compressedB64.length} b64 chars):`, err?.message || err);
-      throw new Error(`Firestore sync write failed (${err?.message || "unknown error"})`);
-    }
-  }
-
-  // Ultra-large multi-MB fallback: split compressed base64 into 400KB subcollection chunks
-  const CHUNK_SIZE = 400_000;
-  const chunks: string[] = [];
-  for (let i = 0; i < compressedB64.length; i += CHUNK_SIZE) {
-    chunks.push(compressedB64.slice(i, i + CHUNK_SIZE));
-  }
-
-  try {
-    const existingChunks = await syncDocRef.collection("chunks").get();
-    const CHUNKS_PER_BATCH = 12; // <= ~4.8 MB per WriteBatch commit (well under Firestore 10 MiB RPC limit)
-
-    for (let start = 0; start < chunks.length; start += CHUNKS_PER_BATCH) {
-      const batch = db.batch();
-      const slice = chunks.slice(start, start + CHUNKS_PER_BATCH);
-      slice.forEach((chunkData, offset) => {
-        const idx = start + offset;
-        const chunkRef = syncDocRef.collection("chunks").doc(`chunk_${String(idx).padStart(4, "0")}`);
-        batch.set(chunkRef, { index: idx, data: chunkData, updated_at: now });
-      });
-      await batch.commit();
-    }
-
-    // Delete any leftover chunks beyond the new chunk count before committing parent doc
-    const staleChunkDocs = existingChunks.docs.filter((d) => {
-      const idx = Number(d.data()?.index);
-      return !Number.isFinite(idx) || idx >= chunks.length || d.id !== `chunk_${String(idx).padStart(4, "0")}`;
+      }
+      return { op, payload: payload ?? {}, valid: true };
     });
-    for (let start = 0; start < staleChunkDocs.length; start += 400) {
-      const delBatch = db.batch();
-      staleChunkDocs.slice(start, start + 400).forEach((d) => delBatch.delete(d.ref));
-      await delBatch.commit();
+
+    for (const item of parsedOps) {
+      if (!item.valid && item.op?.opId) {
+        rejectedOps.push({ opId: item.op.opId, error: item.error || "Invalid operation" });
+      }
     }
 
-    await syncDocRef.set(
-      {
-        user_id: userId,
-        version,
-        last_sync_time: now,
-        storage_encoding: "gzip_chunks",
-        chunk_count: chunks.length,
-        raw_bytes: rawBytes,
-        stats: pkg.stats || null,
-        updated_at: now,
-      },
-      { merge: false }
-    );
-  } catch (err: any) {
-    console.error(`[Server Sync] CRITICAL Firestore chunked write failure for ${userId} (${chunks.length} chunks):`, err?.message || err);
-    throw new Error(`Firestore chunked sync write failed (${err?.message || "unknown error"})`);
+    const validOps = parsedOps.filter((x) => x.valid);
+    let finalServerSeq = 0;
+
+    if (canUseFirestore) {
+      const userRef = db.collection("users").doc(userId);
+      const metaRef = userRef.collection("sync_state").doc("meta");
+      const recordsColl = userRef.collection("records");
+      const appliedColl = userRef.collection("applied_ops");
+
+      // Process in chunks of 50 ops so Firestore transaction read/write limits (max 500) are safely respected
+      const TX_CHUNK = 50;
+      for (let start = 0; start < validOps.length; start += TX_CHUNK) {
+        const chunk = validOps.slice(start, start + TX_CHUNK);
+        await db.runTransaction(async (tx) => {
+          const metaSnap = await tx.get(metaRef);
+          const meta: NormalizedSyncMeta = metaSnap.exists
+            ? {
+                serverSeq: Number(metaSnap.data()?.serverSeq || 0),
+                resetAllBefore: metaSnap.data()?.resetAllBefore ?? null,
+                teacherProfile: metaSnap.data()?.teacherProfile ?? null,
+                migratedFromLegacyAt: metaSnap.data()?.migratedFromLegacyAt || now,
+                updatedAt: now,
+                version: metaSnap.data()?.version || "2.0",
+              }
+            : {
+                serverSeq: 0,
+                resetAllBefore: null,
+                teacherProfile: null,
+                migratedFromLegacyAt: now,
+                updatedAt: now,
+                version: "2.0",
+              };
+
+          // Read applied_ops & current records BEFORE writes (Firestore transaction invariant)
+          const uniqueOpIds = Array.from(new Set(chunk.map((c) => c.op.opId)));
+          const appliedRefs = uniqueOpIds.map((id) => appliedColl.doc(id));
+          const appliedSnaps = await Promise.all(appliedRefs.map((ref) => tx.get(ref)));
+          const alreadyAppliedSet = new Set<string>();
+          appliedSnaps.forEach((snap, idx) => {
+            if (snap.exists) alreadyAppliedSet.add(uniqueOpIds[idx]);
+          });
+
+          const uniqueEntityKeys = Array.from(
+            new Set(chunk.map((c) => makeRecordDocId(c.op.entityType, c.op.entityId)))
+          );
+          const recordSnaps = await Promise.all(
+            uniqueEntityKeys.map((key) => tx.get(recordsColl.doc(key)))
+          );
+          const recordState = new Map<string, NormalizedCloudRecord>();
+          recordSnaps.forEach((snap, idx) => {
+            if (snap.exists) {
+              recordState.set(uniqueEntityKeys[idx], snap.data() as NormalizedCloudRecord);
+            }
+          });
+
+          let seq = Number(meta.serverSeq || 0);
+          let hasResetOp = false;
+          let latestResetIso = meta.resetAllBefore || "";
+
+          const dirtyRecordsToWrite = new Map<string, NormalizedCloudRecord>();
+          const opsToWrite: Array<{ opId: string; data: NormalizedAppliedOp }> = [];
+
+          for (const { op, payload } of chunk) {
+            if (alreadyAppliedSet.has(op.opId)) {
+              ackedOpIds.push(op.opId);
+              continue;
+            }
+            alreadyAppliedSet.add(op.opId);
+
+            const clientTs = op.clientTs || payload?.updatedAt || payload?.recordedAt || payload?.createdAt || now;
+            const recKey = makeRecordDocId(op.entityType, op.entityId);
+
+            if (op.opType === "reset" || op.entityType === "systemReset") {
+              const resetIso = String(payload?.resetAllBefore || clientTs || now);
+              if (!latestResetIso || parseSafeTime(resetIso) > parseSafeTime(latestResetIso)) {
+                latestResetIso = resetIso;
+                meta.resetAllBefore = resetIso;
+              }
+              hasResetOp = true;
+              seq++;
+              opsToWrite.push({
+                opId: op.opId,
+                data: {
+                  opId: op.opId,
+                  entityType: op.entityType,
+                  entityId: op.entityId,
+                  opType: op.opType,
+                  serverSeq: seq,
+                  appliedAt: now,
+                  clientTs,
+                },
+              });
+              ackedOpIds.push(op.opId);
+              continue;
+            }
+
+            if (op.opType === "profile" || op.entityType === "teacherProfile") {
+              const mergedProfile = mergeTeacherProfiles(meta.teacherProfile, payload);
+              meta.teacherProfile = mergedProfile;
+              seq++;
+              const nextRec: NormalizedCloudRecord = {
+                entityType: "teacherProfile",
+                entityId: "profile",
+                deleted: false,
+                deletedAt: null,
+                clientUpdatedAt: clientTs,
+                updatedAt: now,
+                serverSeq: seq,
+                data: mergedProfile,
+              };
+              recordState.set(recKey, nextRec);
+              dirtyRecordsToWrite.set(recKey, nextRec);
+              opsToWrite.push({
+                opId: op.opId,
+                data: {
+                  opId: op.opId,
+                  entityType: "teacherProfile",
+                  entityId: "profile",
+                  opType: op.opType,
+                  serverSeq: seq,
+                  appliedAt: now,
+                  clientTs,
+                },
+              });
+              ackedOpIds.push(op.opId);
+              continue;
+            }
+
+            const existing = recordState.get(recKey);
+            if (op.opType === "delete") {
+              const delRes = resolveDeleteMerge(existing, clientTs, meta.resetAllBefore);
+              if (delRes.accept) {
+                seq++;
+                const nextRec: NormalizedCloudRecord = {
+                  entityType: op.entityType,
+                  entityId: op.entityId,
+                  deleted: true,
+                  deletedAt: delRes.deletedAt,
+                  clientUpdatedAt: delRes.deletedAt,
+                  updatedAt: now,
+                  serverSeq: seq,
+                  data: null,
+                };
+                recordState.set(recKey, nextRec);
+                dirtyRecordsToWrite.set(recKey, nextRec);
+              }
+            } else {
+              const enrichedPayload = { ...payload, id: payload?.id || op.entityId, userId };
+              const upsertRes = resolveUpsertMerge(op.entityType, existing, enrichedPayload, clientTs, meta.resetAllBefore);
+              if (upsertRes.accept) {
+                seq++;
+                const nextRec: NormalizedCloudRecord = {
+                  entityType: op.entityType,
+                  entityId: op.entityId,
+                  deleted: false,
+                  deletedAt: null,
+                  clientUpdatedAt: upsertRes.clientUpdatedAt,
+                  updatedAt: now,
+                  serverSeq: seq,
+                  data: upsertRes.data,
+                };
+                recordState.set(recKey, nextRec);
+                dirtyRecordsToWrite.set(recKey, nextRec);
+              }
+            }
+
+            opsToWrite.push({
+              opId: op.opId,
+              data: {
+                opId: op.opId,
+                entityType: op.entityType,
+                entityId: op.entityId,
+                opType: op.opType,
+                serverSeq: seq,
+                appliedAt: now,
+                clientTs,
+              },
+            });
+            ackedOpIds.push(op.opId);
+          }
+
+          meta.serverSeq = seq;
+          meta.updatedAt = now;
+          finalServerSeq = seq;
+
+          // Execute writes after all reads
+          for (const [recKey, recVal] of dirtyRecordsToWrite.entries()) {
+            tx.set(recordsColl.doc(recKey), sanitizeForFirestore(recVal));
+          }
+          for (const entry of opsToWrite) {
+            tx.set(appliedColl.doc(entry.opId), sanitizeForFirestore(entry.data));
+          }
+          tx.set(metaRef, sanitizeForFirestore(meta), { merge: true });
+
+          // Keep local cache consistent in memory
+          const localNorm = getOrCreateLocalNormalizedStore(userId);
+          localNorm.meta = meta;
+          for (const [recKey, recVal] of dirtyRecordsToWrite.entries()) {
+            localNorm.records[recKey] = recVal;
+          }
+          for (const entry of opsToWrite) {
+            localNorm.appliedOps[entry.opId] = entry.data;
+          }
+
+          // If a systemReset op arrived, tombstone all pre-reset records right after tx via existing helper
+          if (hasResetOp && latestResetIso) {
+            // Handled below outside tx cleanly
+          }
+        });
+      }
+
+      const resetOps = validOps.filter((v) => v.op.opType === "reset" || v.op.entityType === "systemReset");
+      if (resetOps.length > 0) {
+        const lastResetTs = resetOps[resetOps.length - 1].payload?.resetAllBefore || resetOps[resetOps.length - 1].op.clientTs || now;
+        const resetOutcome = await resetUserCloudDataInternal(userId, lastResetTs, true);
+        finalServerSeq = Math.max(finalServerSeq, resetOutcome.serverSeq);
+      } else if (validOps.length === 0) {
+        const metaSnap = await metaRef.get();
+        finalServerSeq = Number(metaSnap.data()?.serverSeq || 0);
+      }
+
+      // Query deltas strictly > sinceSeq
+      const deltaSnap = await recordsColl
+        .where("serverSeq", ">", Number(sinceSeq) || 0)
+        .orderBy("serverSeq", "asc")
+        .limit(250)
+        .get();
+      const deltaRecords = deltaSnap.docs.map((d) => d.data() as NormalizedCloudRecord);
+      persistLocalStore();
+
+      return {
+        ackedOpIds: Array.from(new Set(ackedOpIds)),
+        rejectedOps,
+        serverSeq: finalServerSeq,
+        deltaRecords,
+      };
+    }
+
+    // Local Fallback Atomic Store Path (when Firestore is offline / sandbox)
+    const localNorm = getOrCreateLocalNormalizedStore(userId);
+    let seq = Number(localNorm.meta.serverSeq || 0);
+
+    for (const { op, payload } of validOps) {
+      if (localNorm.appliedOps[op.opId]) {
+        ackedOpIds.push(op.opId);
+        continue;
+      }
+      const clientTs = op.clientTs || payload?.updatedAt || payload?.recordedAt || payload?.createdAt || now;
+      const recKey = makeRecordDocId(op.entityType, op.entityId);
+
+      if (op.opType === "reset" || op.entityType === "systemReset") {
+        const resetIso = String(payload?.resetAllBefore || clientTs || now);
+        const resetOutcome = await resetUserCloudDataInternal(userId, resetIso, false);
+        seq = Math.max(seq, resetOutcome.serverSeq);
+        localNorm.appliedOps[op.opId] = {
+          opId: op.opId,
+          entityType: op.entityType,
+          entityId: op.entityId,
+          opType: op.opType,
+          serverSeq: seq,
+          appliedAt: now,
+          clientTs,
+        };
+        ackedOpIds.push(op.opId);
+        continue;
+      }
+
+      if (op.opType === "profile" || op.entityType === "teacherProfile") {
+        const mergedProfile = mergeTeacherProfiles(localNorm.meta.teacherProfile, payload);
+        localNorm.meta.teacherProfile = mergedProfile;
+        seq++;
+        localNorm.records[recKey] = {
+          entityType: "teacherProfile",
+          entityId: "profile",
+          deleted: false,
+          deletedAt: null,
+          clientUpdatedAt: clientTs,
+          updatedAt: now,
+          serverSeq: seq,
+          data: mergedProfile,
+        };
+        localNorm.appliedOps[op.opId] = {
+          opId: op.opId,
+          entityType: "teacherProfile",
+          entityId: "profile",
+          opType: op.opType,
+          serverSeq: seq,
+          appliedAt: now,
+          clientTs,
+        };
+        ackedOpIds.push(op.opId);
+        continue;
+      }
+
+      const existing = localNorm.records[recKey];
+      if (op.opType === "delete") {
+        const delRes = resolveDeleteMerge(existing, clientTs, localNorm.meta.resetAllBefore);
+        if (delRes.accept) {
+          seq++;
+          localNorm.records[recKey] = {
+            entityType: op.entityType,
+            entityId: op.entityId,
+            deleted: true,
+            deletedAt: delRes.deletedAt,
+            clientUpdatedAt: delRes.deletedAt,
+            updatedAt: now,
+            serverSeq: seq,
+            data: null,
+          };
+        }
+      } else {
+        const enrichedPayload = { ...payload, id: payload?.id || op.entityId, userId };
+        const upsertRes = resolveUpsertMerge(op.entityType, existing, enrichedPayload, clientTs, localNorm.meta.resetAllBefore);
+        if (upsertRes.accept) {
+          seq++;
+          localNorm.records[recKey] = {
+            entityType: op.entityType,
+            entityId: op.entityId,
+            deleted: false,
+            deletedAt: null,
+            clientUpdatedAt: upsertRes.clientUpdatedAt,
+            updatedAt: now,
+            serverSeq: seq,
+            data: upsertRes.data,
+          };
+        }
+      }
+
+      localNorm.appliedOps[op.opId] = {
+        opId: op.opId,
+        entityType: op.entityType,
+        entityId: op.entityId,
+        opType: op.opType,
+        serverSeq: seq,
+        appliedAt: now,
+        clientTs,
+      };
+      ackedOpIds.push(op.opId);
+    }
+
+    localNorm.meta.serverSeq = seq;
+    localNorm.meta.updatedAt = now;
+    localNorm.meta.migratedFromLegacyAt = localNorm.meta.migratedFromLegacyAt || now;
+    persistLocalStore();
+
+    const deltaRecords = Object.values(localNorm.records)
+      .filter((r) => Number(r.serverSeq || 0) > (Number(sinceSeq) || 0))
+      .sort((a, b) => a.serverSeq - b.serverSeq)
+      .slice(0, 250);
+
+    return {
+      ackedOpIds: Array.from(new Set(ackedOpIds)),
+      rejectedOps,
+      serverSeq: seq,
+      deltaRecords,
+    };
+  });
+}
+
+export async function getSyncDeltaSince(
+  userId: string,
+  sinceSeq = 0,
+  limit = 250
+): Promise<{
+  records: NormalizedCloudRecord[];
+  serverSeq: number;
+  hasMore: boolean;
+  resetAllBefore: string | null;
+}> {
+  if (!userId) {
+    return { records: [], serverSeq: 0, hasMore: false, resetAllBefore: null };
   }
+  const safeLimit = Math.max(1, Math.min(500, Number(limit) || 250));
+  const safeSince = Math.max(0, Number(sinceSeq) || 0);
+
+  return withUserSyncLock(userId, async () => {
+    const { canUseFirestore } = await ensureNormalizedStoreReady(userId);
+
+    if (canUseFirestore) {
+      const userRef = db.collection("users").doc(userId);
+      const [metaSnap, deltaSnap] = await Promise.all([
+        userRef.collection("sync_state").doc("meta").get(),
+        userRef
+          .collection("records")
+          .where("serverSeq", ">", safeSince)
+          .orderBy("serverSeq", "asc")
+          .limit(safeLimit + 1)
+          .get(),
+      ]);
+
+      const metaData = metaSnap.exists ? (metaSnap.data() as NormalizedSyncMeta) : null;
+      const docs = deltaSnap.docs.map((d) => d.data() as NormalizedCloudRecord);
+      const hasMore = docs.length > safeLimit;
+      const records = hasMore ? docs.slice(0, safeLimit) : docs;
+      const topRecordSeq = records.length > 0 ? Number(records[records.length - 1].serverSeq || 0) : 0;
+      const serverSeq = Math.max(Number(metaData?.serverSeq || 0), topRecordSeq);
+
+      return {
+        records,
+        serverSeq,
+        hasMore,
+        resetAllBefore: metaData?.resetAllBefore ?? null,
+      };
+    }
+
+    const localNorm = getOrCreateLocalNormalizedStore(userId);
+    const matching = Object.values(localNorm.records)
+      .filter((r) => Number(r.serverSeq || 0) > safeSince)
+      .sort((a, b) => a.serverSeq - b.serverSeq);
+    const hasMore = matching.length > safeLimit;
+    const records = hasMore ? matching.slice(0, safeLimit) : matching;
+    return {
+      records,
+      serverSeq: Number(localNorm.meta.serverSeq || 0),
+      hasMore,
+      resetAllBefore: localNorm.meta.resetAllBefore ?? null,
+    };
+  });
+}
+
+export async function getCloudDataPackage(userId: string): Promise<any | null> {
+  if (!userId) return null;
+
+  return withUserSyncLock(userId, async () => {
+    const { canUseFirestore, hasAnyState } = await ensureNormalizedStoreReady(userId);
+    if (canUseFirestore) {
+      const store = await readAllNormalizedFromFirestore(userId);
+      if (!store) return null;
+      return reconstructPackageFromNormalizedStore(userId, store);
+    }
+
+    if (!hasAnyState && !localStore.normalizedStores?.[userId]) {
+      return null;
+    }
+    const localNorm = getOrCreateLocalNormalizedStore(userId);
+    if (!localNorm.meta.migratedFromLegacyAt && localNorm.meta.serverSeq === 0 && Object.keys(localNorm.records).length === 0) {
+      return null;
+    }
+    return reconstructPackageFromNormalizedStore(userId, localNorm);
+  });
 }
 
 export async function saveCloudDataPackage(userId: string, dataPackage: any): Promise<{ lastSyncTime: string; stats?: any }> {
-  const now = new Date().toISOString();
-  const updatedPkg = sanitizeForFirestore({
-    ...dataPackage,
-    userId,
-    lastSyncTime: now,
-  });
+  return withUserSyncLock(userId, async () => {
+    const canUseFirestore = await isFirestoreConnected();
+    const now = new Date().toISOString();
+    const seeded = buildSeedStoreFromLegacyPackage(userId, dataPackage);
 
-  // Always update local persistent store first
-  localStore.syncPackages[userId] = updatedPkg;
-  persistLocalStore();
-
-  const canUseFirestore = await isFirestoreConnected();
-  if (canUseFirestore) {
-    await writePackageToFirestoreSafe(userId, dataPackage.version || "2.0", now, updatedPkg);
-
-    try {
-      const auditRef = db.collection("sync_audit_logs").doc();
-      const totalRecords =
-        (dataPackage.students?.length || 0) +
-        (dataPackage.groups?.length || 0) +
-        (dataPackage.sessions?.length || 0) +
-        (dataPackage.payments?.length || 0);
-      auditRef.set({
-        id: auditRef.id,
-        user_id: userId,
-        action: "sync_push",
-        client_ip: "cloud_server",
-        timestamp: now,
-        records_count: totalRecords,
-      }).catch(() => {});
-    } catch {}
-  }
-
-  return { lastSyncTime: now, stats: updatedPkg.stats };
-}
-
-export interface ServerDeletionTombstone {
-  id: string;
-  entityType: 'student' | 'group' | 'enrollment' | 'session' | 'attendance' | 'payment' | 'creditLog' | 'homeworkAssignment' | 'homeworkTest' | 'behaviorLog';
-  userId: string;
-  deletedAt: string;
-}
-
-function mergeTombstones(
-  localTombstones: ServerDeletionTombstone[] = [],
-  cloudTombstones: ServerDeletionTombstone[] = []
-): ServerDeletionTombstone[] {
-  const map = new Map<string, ServerDeletionTombstone>();
-  for (const t of [...(cloudTombstones || []), ...(localTombstones || [])]) {
-    if (!t || !t.id || !t.entityType) continue;
-    const key = `${t.entityType}:${t.id}`;
-    const existing = map.get(key);
-    const tMs = new Date(t.deletedAt || 0).getTime() || 0;
-    const eMs = existing ? (new Date(existing.deletedAt || 0).getTime() || 0) : 0;
-    if (!existing || tMs > eMs) {
-      map.set(key, t);
-    }
-  }
-  return Array.from(map.values());
-}
-
-function mergeEntities<T extends { id?: string; updatedAt?: string; createdAt?: string; recordedAt?: string }>(
-  entityType: ServerDeletionTombstone['entityType'],
-  localList: T[] = [],
-  cloudList: T[] = [],
-  tombstoneMap: Map<string, string>,
-  resetAllBefore?: string
-): T[] {
-  const parseTs = (s?: string | null): number => {
-    if (!s) return 0;
-    const ms = new Date(s).getTime();
-    return Number.isNaN(ms) ? 0 : ms;
-  };
-  const map = new Map<string, T>();
-  const resetTime = parseTs(resetAllBefore);
-
-  // 1. Process cloud items
-  for (const item of (cloudList || [])) {
-    if (!item || !item.id) continue;
-    const itemTime = parseTs(item.updatedAt || item.createdAt || item.recordedAt);
-
-    if (resetTime > 0 && itemTime > 0 && itemTime <= resetTime) {
-      continue;
-    }
-
-    const deletedAt = tombstoneMap.get(`${entityType}:${item.id}`);
-    if (deletedAt) {
-      const delTime = parseTs(deletedAt);
-      if (itemTime > 0 && delTime > 0 && itemTime <= delTime) {
-        continue;
+    // Preserve monotonic serverSeq higher than any previously issued seq
+    let baseSeq = 0;
+    if (canUseFirestore) {
+      const metaSnap = await db.collection("users").doc(userId).collection("sync_state").doc("meta").get();
+      if (metaSnap.exists) {
+        baseSeq = Number(metaSnap.data()?.serverSeq || 0);
       }
-    }
-
-    map.set(item.id, item);
-  }
-
-  // 2. Process local items
-  for (const item of (localList || [])) {
-    if (!item || !item.id) continue;
-    const itemTime = parseTs(item.updatedAt || item.createdAt || item.recordedAt);
-
-    if (resetTime > 0 && itemTime > 0 && itemTime <= resetTime) {
-      continue;
-    }
-
-    const deletedAt = tombstoneMap.get(`${entityType}:${item.id}`);
-    if (deletedAt) {
-      const delTime = parseTs(deletedAt);
-      if (itemTime > 0 && delTime > 0 && itemTime <= delTime) {
-        continue;
+      // Tombstone previously existing records omitted in full push
+      const existingSnap = await db.collection("users").doc(userId).collection("records").get();
+      let seq = baseSeq;
+      for (const rec of Object.values(seeded.records)) {
+        seq++;
+        rec.serverSeq = seq;
       }
-    }
-
-    const existing = map.get(item.id);
-    if (existing) {
-      const existingTime = parseTs(existing.updatedAt || existing.createdAt || existing.recordedAt);
-
-      if (existingTime > itemTime) {
-        let mergedObj: any = { ...item, ...existing };
-        if (entityType === 'session' && (item as any).status === 'completed' && (existing as any).status !== 'completed') {
-          mergedObj = { ...existing, ...item, status: 'completed' };
+      for (const existingDoc of existingSnap.docs) {
+        if (!seeded.records[existingDoc.id]) {
+          const oldRec = existingDoc.data() as NormalizedCloudRecord;
+          if (!oldRec.deleted && oldRec.entityType !== "teacherProfile") {
+            seq++;
+            seeded.records[existingDoc.id] = {
+              entityType: oldRec.entityType,
+              entityId: oldRec.entityId,
+              deleted: true,
+              deletedAt: now,
+              clientUpdatedAt: now,
+              updatedAt: now,
+              serverSeq: seq,
+              data: null,
+            };
+          }
         }
-        map.set(item.id, mergedObj);
-      } else {
-        map.set(item.id, { ...existing, ...item });
       }
-    } else {
-      map.set(item.id, item);
-    }
-  }
+      seeded.meta.serverSeq = seq;
+      seeded.meta.updatedAt = now;
+      await writeRecordsBatchToFirestore(userId, Object.values(seeded.records), seeded.meta);
 
-  return Array.from(map.values());
+      try {
+        const auditRef = db.collection("sync_audit_logs").doc();
+        const totalRecords =
+          (dataPackage.students?.length || 0) +
+          (dataPackage.groups?.length || 0) +
+          (dataPackage.sessions?.length || 0) +
+          (dataPackage.payments?.length || 0);
+        auditRef
+          .set({
+            id: auditRef.id,
+            user_id: userId,
+            action: "sync_push",
+            client_ip: "cloud_server",
+            timestamp: now,
+            records_count: totalRecords,
+          })
+          .catch(() => {});
+      } catch {}
+    } else {
+      const prevNorm = localStore.normalizedStores?.[userId];
+      baseSeq = Number(prevNorm?.meta?.serverSeq || 0);
+      let seq = baseSeq;
+      for (const rec of Object.values(seeded.records)) {
+        seq++;
+        rec.serverSeq = seq;
+      }
+      if (prevNorm) {
+        for (const [docId, oldRec] of Object.entries(prevNorm.records)) {
+          if (!seeded.records[docId] && !oldRec.deleted && oldRec.entityType !== "teacherProfile") {
+            seq++;
+            seeded.records[docId] = {
+              entityType: oldRec.entityType,
+              entityId: oldRec.entityId,
+              deleted: true,
+              deletedAt: now,
+              clientUpdatedAt: now,
+              updatedAt: now,
+              serverSeq: seq,
+              data: null,
+            };
+          }
+        }
+      }
+      seeded.meta.serverSeq = seq;
+      seeded.meta.updatedAt = now;
+    }
+
+    if (!localStore.normalizedStores) localStore.normalizedStores = {};
+    localStore.normalizedStores[userId] = seeded;
+    const reconstructed = reconstructPackageFromNormalizedStore(userId, seeded);
+    persistLocalStore();
+
+    return { lastSyncTime: now, stats: reconstructed.stats };
+  });
 }
 
 export async function mergeCloudDataPackage(userId: string, incomingPackage: any): Promise<{ dataPackage: any; merged: boolean }> {
-  const existingCloud = await getCloudDataPackage(userId);
+  return withUserSyncLock(userId, async () => {
+    const { canUseFirestore } = await ensureNormalizedStoreReady(userId);
+    const now = new Date().toISOString();
+
+    let store: NormalizedUserStore;
+    if (canUseFirestore) {
+      store = (await readAllNormalizedFromFirestore(userId)) || getOrCreateLocalNormalizedStore(userId);
+    } else {
+      store = getOrCreateLocalNormalizedStore(userId);
+    }
+
+    const hadExisting = Object.keys(store.records).length > 0 || Number(store.meta.serverSeq || 0) > 0 || Boolean(store.meta.resetAllBefore);
+
+    // Resolve resetAllBefore
+    const localReset = incomingPackage?.resetAllBefore;
+    const cloudReset = store.meta.resetAllBefore;
+    if (localReset && cloudReset) {
+      store.meta.resetAllBefore = parseSafeTime(localReset) >= parseSafeTime(cloudReset) ? localReset : cloudReset;
+    } else {
+      store.meta.resetAllBefore = localReset || cloudReset || null;
+    }
+
+    let seq = Number(store.meta.serverSeq || 0);
+    const dirtyRecords: NormalizedCloudRecord[] = [];
+
+    // Merge incoming tombstones
+    for (const t of incomingPackage?.tombstones || []) {
+      if (!t || !t.id || !t.entityType) continue;
+      const key = makeRecordDocId(t.entityType, t.id);
+      const existing = store.records[key];
+      const delTs = t.deletedAt || now;
+      const res = resolveDeleteMerge(existing, delTs, store.meta.resetAllBefore);
+      if (res.accept) {
+        seq++;
+        const nextRec: NormalizedCloudRecord = {
+          entityType: t.entityType,
+          entityId: String(t.id),
+          deleted: true,
+          deletedAt: res.deletedAt,
+          clientUpdatedAt: res.deletedAt,
+          updatedAt: now,
+          serverSeq: seq,
+          data: null,
+        };
+        store.records[key] = nextRec;
+        dirtyRecords.push(nextRec);
+      }
+    }
+
+    // Merge incoming entity collections
+    for (const { entityType, field } of ENTITY_COLLECTION_MAP) {
+      const list = Array.isArray(incomingPackage?.[field]) ? incomingPackage[field] : [];
+      for (const item of list) {
+        if (!item || !item.id) continue;
+        const itemId = String(item.id);
+        const key = makeRecordDocId(entityType, itemId);
+        const existing = store.records[key];
+        const tsStr = item.updatedAt || item.recordedAt || item.createdAt || now;
+        const res = resolveUpsertMerge(entityType, existing, { ...item, userId }, tsStr, store.meta.resetAllBefore);
+        if (res.accept) {
+          seq++;
+          const nextRec: NormalizedCloudRecord = {
+            entityType,
+            entityId: itemId,
+            deleted: false,
+            deletedAt: null,
+            clientUpdatedAt: res.clientUpdatedAt,
+            updatedAt: now,
+            serverSeq: seq,
+            data: res.data,
+          };
+          store.records[key] = nextRec;
+          dirtyRecords.push(nextRec);
+        }
+      }
+    }
+
+    // Merge teacherProfile
+    if (incomingPackage?.teacherProfile && typeof incomingPackage.teacherProfile === "object") {
+      const mergedProfile = mergeTeacherProfiles(store.meta.teacherProfile, incomingPackage.teacherProfile);
+      store.meta.teacherProfile = mergedProfile;
+      seq++;
+      const profRec: NormalizedCloudRecord = {
+        entityType: "teacherProfile",
+        entityId: "profile",
+        deleted: false,
+        deletedAt: null,
+        clientUpdatedAt: now,
+        updatedAt: now,
+        serverSeq: seq,
+        data: mergedProfile,
+      };
+      store.records[makeRecordDocId("teacherProfile", "profile")] = profRec;
+      dirtyRecords.push(profRec);
+    }
+
+    store.meta.serverSeq = seq;
+    store.meta.updatedAt = now;
+    store.meta.migratedFromLegacyAt = store.meta.migratedFromLegacyAt || now;
+    store.meta.version = incomingPackage?.version || store.meta.version || "2.0";
+
+    if (canUseFirestore) {
+      await writeRecordsBatchToFirestore(userId, dirtyRecords, store.meta);
+    }
+
+    if (!localStore.normalizedStores) localStore.normalizedStores = {};
+    localStore.normalizedStores[userId] = store;
+    persistLocalStore();
+
+    const mergedPackage = reconstructPackageFromNormalizedStore(userId, store);
+    return { dataPackage: mergedPackage, merged: hadExisting };
+  });
+}
+
+async function resetUserCloudDataInternal(
+  userId: string,
+  resetAllBefore: string | undefined,
+  canUseFirestore: boolean
+): Promise<{
+  success: boolean;
+  acknowledged: boolean;
+  resetAllBefore: string;
+  serverSeq: number;
+  verifiedActiveStudents: number;
+  verifiedActiveGroups: number;
+  verifiedActiveSessions: number;
+}> {
+  const resetTimestamp = resetAllBefore || new Date().toISOString();
+  const resetTime = parseSafeTime(resetTimestamp) || Date.now();
   const now = new Date().toISOString();
 
-  const mergedTombstones = mergeTombstones(
-    incomingPackage?.tombstones || [],
-    existingCloud?.tombstones || []
-  );
+  let store: NormalizedUserStore;
+  if (canUseFirestore) {
+    store = (await readAllNormalizedFromFirestore(userId)) || getOrCreateLocalNormalizedStore(userId);
+  } else {
+    store = getOrCreateLocalNormalizedStore(userId);
+  }
 
-  const tombstoneMap = new Map<string, string>();
-  for (const t of mergedTombstones) {
-    if (t && t.id && t.entityType) {
-      tombstoneMap.set(`${t.entityType}:${t.id}`, t.deletedAt);
+  let effectiveReset = resetTimestamp;
+  if (store.meta.resetAllBefore && parseSafeTime(store.meta.resetAllBefore) > resetTime) {
+    effectiveReset = store.meta.resetAllBefore;
+  }
+  const effectiveResetTime = parseSafeTime(effectiveReset);
+
+  let seq = Number(store.meta.serverSeq || 0);
+  const dirtyRecords: NormalizedCloudRecord[] = [];
+
+  for (const [docKey, rec] of Object.entries(store.records)) {
+    if (!rec || rec.entityType === "teacherProfile" || rec.entityType === "systemReset") continue;
+    if (rec.deleted) continue;
+    const itemTs = parseSafeTime(
+      rec.data?.updatedAt || rec.data?.recordedAt || rec.data?.createdAt || rec.clientUpdatedAt || rec.updatedAt
+    );
+    if (itemTs <= effectiveResetTime) {
+      seq++;
+      const tombRec: NormalizedCloudRecord = {
+        entityType: rec.entityType,
+        entityId: rec.entityId,
+        deleted: true,
+        deletedAt: effectiveReset,
+        clientUpdatedAt: effectiveReset,
+        updatedAt: now,
+        serverSeq: seq,
+        data: null,
+      };
+      store.records[docKey] = tombRec;
+      dirtyRecords.push(tombRec);
     }
   }
 
-  let effectiveResetAllBefore: string | undefined = undefined;
-  const localReset = incomingPackage?.resetAllBefore;
-  const cloudReset = existingCloud?.resetAllBefore;
-  if (localReset && cloudReset) {
-    effectiveResetAllBefore = new Date(localReset).getTime() >= new Date(cloudReset).getTime() ? localReset : cloudReset;
-  } else {
-    effectiveResetAllBefore = localReset || cloudReset;
-  }
-
-  if (!existingCloud) {
-    const initialStudents = mergeEntities('student', incomingPackage.students || [], [], tombstoneMap, effectiveResetAllBefore);
-    const initialGroups = mergeEntities('group', incomingPackage.groups || [], [], tombstoneMap, effectiveResetAllBefore);
-    const initialEnrollments = mergeEntities('enrollment', incomingPackage.enrollments || [], [], tombstoneMap, effectiveResetAllBefore);
-    const initialSessions = mergeEntities('session', incomingPackage.sessions || [], [], tombstoneMap, effectiveResetAllBefore);
-    const initialAttendance = mergeEntities('attendance', incomingPackage.attendance || [], [], tombstoneMap, effectiveResetAllBefore);
-    const initialPayments = mergeEntities('payment', incomingPackage.payments || [], [], tombstoneMap, effectiveResetAllBefore);
-    const initialCreditLogs = mergeEntities('creditLog', incomingPackage.creditLogs || [], [], tombstoneMap, effectiveResetAllBefore);
-    const initialBehaviorLogs = mergeEntities('behaviorLog', incomingPackage.behaviorLogs || [], [], tombstoneMap, effectiveResetAllBefore);
-
-    const initialHomeworkTests = mergeEntities('homeworkTest', incomingPackage.homeworkTests || [], [], tombstoneMap, effectiveResetAllBefore);
-    const initialHomeworkAssignments = mergeEntities('homeworkAssignment', incomingPackage.homeworkAssignments || [], [], tombstoneMap, effectiveResetAllBefore);
-    const initialHomeworkQuestionResults = Array.isArray(incomingPackage.homeworkQuestionResults)
-      ? incomingPackage.homeworkQuestionResults
-      : [];
-
-    const saved = {
-      ...incomingPackage,
-      userId,
-      lastSyncTime: now,
-      students: initialStudents,
-      groups: initialGroups,
-      enrollments: initialEnrollments,
-      sessions: initialSessions,
-      attendance: initialAttendance,
-      payments: initialPayments,
-      creditLogs: initialCreditLogs,
-      behaviorLogs: initialBehaviorLogs,
-      homeworkTests: initialHomeworkTests,
-      homeworkAssignments: initialHomeworkAssignments,
-      homeworkQuestionResults: initialHomeworkQuestionResults,
-      tombstones: mergedTombstones,
-      resetAllBefore: effectiveResetAllBefore,
-      stats: {
-        totalStudents: initialStudents.length,
-        totalGroups: initialGroups.length,
-        totalSessions: initialSessions.length,
-        totalPayments: initialPayments.length,
-        totalHomeworkAssignments: initialHomeworkAssignments.length,
-      },
-    };
-    await saveCloudDataPackage(userId, saved);
-    return { dataPackage: saved, merged: false };
-  }
-
-  const mergedStudents = mergeEntities('student', incomingPackage.students, existingCloud.students, tombstoneMap, effectiveResetAllBefore);
-  const mergedGroups = mergeEntities('group', incomingPackage.groups, existingCloud.groups, tombstoneMap, effectiveResetAllBefore);
-  const mergedEnrollments = mergeEntities('enrollment', incomingPackage.enrollments, existingCloud.enrollments, tombstoneMap, effectiveResetAllBefore);
-  const mergedSessions = mergeEntities('session', incomingPackage.sessions, existingCloud.sessions, tombstoneMap, effectiveResetAllBefore);
-  const mergedAttendance = mergeEntities('attendance', incomingPackage.attendance, existingCloud.attendance, tombstoneMap, effectiveResetAllBefore);
-  const mergedPayments = mergeEntities('payment', incomingPackage.payments, existingCloud.payments, tombstoneMap, effectiveResetAllBefore);
-  const mergedCreditLogs = mergeEntities('creditLog', incomingPackage.creditLogs || [], existingCloud.creditLogs || [], tombstoneMap, effectiveResetAllBefore);
-  const mergedBehaviorLogs = mergeEntities('behaviorLog', incomingPackage.behaviorLogs || [], existingCloud.behaviorLogs || [], tombstoneMap, effectiveResetAllBefore);
-  const mergedHomeworkTests = mergeEntities('homeworkTest', incomingPackage.homeworkTests || [], existingCloud.homeworkTests || [], tombstoneMap, effectiveResetAllBefore);
-  const mergedHomeworkAssignments = mergeEntities('homeworkAssignment', incomingPackage.homeworkAssignments || [], existingCloud.homeworkAssignments || [], tombstoneMap, effectiveResetAllBefore);
-
-  const qMap = new Map<string, any>();
-  for (const q of (existingCloud.homeworkQuestionResults || [])) {
-    if (q && q.id) qMap.set(q.id, q);
-  }
-  for (const q of (incomingPackage.homeworkQuestionResults || [])) {
-    if (q && q.id) qMap.set(q.id, q);
-  }
-  const mergedHomeworkQuestionResults = Array.from(qMap.values());
-
-  const mergedMonthlyInvoices = incomingPackage.monthlyInvoices || existingCloud.monthlyInvoices || [];
-  const mergedProfile = { ...(existingCloud.teacherProfile || {}), ...(incomingPackage.teacherProfile || {}) };
-
-  const mergedPackage = {
-    version: incomingPackage.version || "2.0",
-    userId,
-    lastSyncTime: now,
-    students: mergedStudents,
-    groups: mergedGroups,
-    enrollments: mergedEnrollments,
-    sessions: mergedSessions,
-    attendance: mergedAttendance,
-    payments: mergedPayments,
-    creditLogs: mergedCreditLogs,
-    behaviorLogs: mergedBehaviorLogs,
-    homeworkTests: mergedHomeworkTests,
-    homeworkAssignments: mergedHomeworkAssignments,
-    homeworkQuestionResults: mergedHomeworkQuestionResults,
-    monthlyInvoices: mergedMonthlyInvoices,
-    teacherProfile: mergedProfile,
-    tombstones: mergedTombstones,
-    resetAllBefore: effectiveResetAllBefore,
-    stats: {
-      totalStudents: mergedStudents.length,
-      totalGroups: mergedGroups.length,
-      totalSessions: mergedSessions.length,
-      totalPayments: mergedPayments.length,
-      totalHomeworkAssignments: mergedHomeworkAssignments.length,
-    },
+  store.meta = {
+    ...store.meta,
+    serverSeq: seq,
+    resetAllBefore: effectiveReset,
+    updatedAt: now,
+    migratedFromLegacyAt: store.meta.migratedFromLegacyAt || now,
   };
 
-  await saveCloudDataPackage(userId, mergedPackage);
-  return { dataPackage: mergedPackage, merged: true };
+  if (canUseFirestore) {
+    await writeRecordsBatchToFirestore(userId, dirtyRecords, store.meta);
+  }
+
+  if (!localStore.normalizedStores) localStore.normalizedStores = {};
+  localStore.normalizedStores[userId] = store;
+  persistLocalStore();
+
+  const reconstructed = reconstructPackageFromNormalizedStore(userId, store);
+  return {
+    success: true,
+    acknowledged: true,
+    resetAllBefore: effectiveReset,
+    serverSeq: seq,
+    verifiedActiveStudents: reconstructed.students?.length || 0,
+    verifiedActiveGroups: reconstructed.groups?.length || 0,
+    verifiedActiveSessions: reconstructed.sessions?.length || 0,
+  };
 }
 
 export async function resetUserCloudData(
@@ -1366,103 +2248,16 @@ export async function resetUserCloudData(
   verifiedActiveGroups: number;
   verifiedActiveSessions: number;
 }> {
-  const resetTimestamp = resetAllBefore || new Date().toISOString();
-  const resetTime = new Date(resetTimestamp).getTime();
-
-  // Fetch current package (supports json, gzip_base64, and gzip_chunks)
-  let existingPkg: any = localStore.syncPackages[userId] || {};
-  const canUseFirestore = await isFirestoreConnected();
-  if (canUseFirestore) {
-    try {
-      const firestorePkg = await readRawCloudPackageFromFirestore(userId);
-      if (firestorePkg) {
-        existingPkg = firestorePkg;
-      }
-    } catch {}
-  }
-
-  let effectiveReset = resetTimestamp;
-  if (existingPkg.resetAllBefore) {
-    if (new Date(existingPkg.resetAllBefore).getTime() > resetTime) {
-      effectiveReset = existingPkg.resetAllBefore;
-    }
-  }
-
-  const effectiveResetTime = new Date(effectiveReset).getTime();
-
-  const filterPostReset = (items: any[] = []) => {
-    if (!Array.isArray(items)) return [];
-    return items.filter((it) => {
-      if (!it || !it.id) return false;
-      const tStr = it.updatedAt || it.createdAt || it.recordedAt || "";
-      const t = tStr ? new Date(tStr).getTime() : 0;
-      return t > effectiveResetTime;
-    });
-  };
-
-  const remainingStudents = filterPostReset(existingPkg.students);
-  const remainingGroups = filterPostReset(existingPkg.groups);
-  const remainingEnrollments = filterPostReset(existingPkg.enrollments);
-  const remainingSessions = filterPostReset(existingPkg.sessions);
-  const remainingAttendance = filterPostReset(existingPkg.attendance);
-  const remainingPayments = filterPostReset(existingPkg.payments);
-  const remainingCreditLogs = filterPostReset(existingPkg.creditLogs);
-  const remainingBehaviorLogs = filterPostReset(existingPkg.behaviorLogs);
-  const remainingHomeworkTests = filterPostReset(existingPkg.homeworkTests);
-  const remainingHomeworkAssignments = filterPostReset(existingPkg.homeworkAssignments);
-
-  const now = new Date().toISOString();
-  const resetPackage = sanitizeForFirestore({
-    version: "2.0",
-    userId,
-    lastSyncTime: now,
-    resetAllBefore: effectiveReset,
-    students: remainingStudents,
-    groups: remainingGroups,
-    enrollments: remainingEnrollments,
-    sessions: remainingSessions,
-    attendance: remainingAttendance,
-    payments: remainingPayments,
-    creditLogs: remainingCreditLogs,
-    behaviorLogs: remainingBehaviorLogs,
-    homeworkTests: remainingHomeworkTests,
-    homeworkAssignments: remainingHomeworkAssignments,
-    homeworkQuestionResults: [],
-    monthlyInvoices: [],
-    teacherProfile: existingPkg.teacherProfile || null,
-    tombstones: [],
-    stats: {
-      totalStudents: remainingStudents.length,
-      totalGroups: remainingGroups.length,
-      totalSessions: remainingSessions.length,
-      totalPayments: remainingPayments.length,
-      totalHomeworkAssignments: remainingHomeworkAssignments.length,
-    },
+  return withUserSyncLock(userId, async () => {
+    const { canUseFirestore } = await ensureNormalizedStoreReady(userId);
+    const res = await resetUserCloudDataInternal(userId, resetAllBefore, canUseFirestore);
+    return {
+      success: res.success,
+      acknowledged: res.acknowledged,
+      resetAllBefore: res.resetAllBefore,
+      verifiedActiveStudents: res.verifiedActiveStudents,
+      verifiedActiveGroups: res.verifiedActiveGroups,
+      verifiedActiveSessions: res.verifiedActiveSessions,
+    };
   });
-
-  // Save to local persistent store
-  localStore.syncPackages[userId] = resetPackage;
-  persistLocalStore();
-
-  if (canUseFirestore) {
-    try {
-      await writePackageToFirestoreSafe(userId, "2.0", now, resetPackage);
-    } catch (err: any) {
-      console.error(`[Server Sync] Firestore reset write error for ${userId}:`, err?.message || err);
-      throw new Error(`Firestore reset write failed (${err?.message || "unknown error"})`);
-    }
-  }
-
-  const verifiedActiveStudents = resetPackage.students?.length || 0;
-  const verifiedActiveGroups = resetPackage.groups?.length || 0;
-  const verifiedActiveSessions = resetPackage.sessions?.length || 0;
-
-  return {
-    success: true,
-    acknowledged: true,
-    resetAllBefore: effectiveReset,
-    verifiedActiveStudents,
-    verifiedActiveGroups,
-    verifiedActiveSessions,
-  };
 }

@@ -98,11 +98,13 @@ export const EnrollExistingStudentModal: React.FC<EnrollExistingStudentModalProp
     vacationPeriods: [],
   });
   const [periodError, setPeriodError] = useState<string | null>(null);
+  const [isSaving, setIsSaving] = useState(false);
 
   useEffect(() => {
     if (isOpen) {
       setPeriodValue({ startDate: undefined, endDate: undefined, vacationPeriods: [] });
       setPeriodError(null);
+      setIsSaving(false);
     }
   }, [isOpen]);
 
@@ -169,8 +171,8 @@ export const EnrollExistingStudentModal: React.FC<EnrollExistingStudentModalProp
     });
   };
 
-  const handleSave = () => {
-    if (selectedStudentIds.length === 0) return;
+  const handleSave = async () => {
+    if (selectedStudentIds.length === 0 || isSaving) return;
 
     const validation = validateEnrollmentPeriod(periodValue, language);
     if (!validation.valid) {
@@ -184,69 +186,84 @@ export const EnrollExistingStudentModal: React.FC<EnrollExistingStudentModalProp
       cleanPeriod.startDate || cleanPeriod.endDate || cleanPeriod.vacationPeriods.length > 0
     );
 
-    if (enrollmentKind === 'private_service') {
-      const isPkg = privBillingMode === 'package';
-      const isHr = privBillingMode === 'hourly';
+    if (enrollmentKind !== 'private_service' && !selectedGroupId) return;
 
-      const cleanPrivTimes: Record<string, string[]> = {};
-      privDays.forEach((d) => {
-        const list = normalizeScheduleTimesList(privTimes[d] || [privTime || '16:00']);
-        cleanPrivTimes[d] = list.length > 0 ? list : ['16:00'];
+    setIsSaving(true);
+    try {
+      await db.runBatchAsync(() => {
+        if (enrollmentKind === 'private_service') {
+          const isPkg = privBillingMode === 'package';
+          const isHr = privBillingMode === 'hourly';
+
+          const cleanPrivTimes: Record<string, string[]> = {};
+          privDays.forEach((d) => {
+            const list = normalizeScheduleTimesList(privTimes[d] || [privTime || '16:00']);
+            cleanPrivTimes[d] = list.length > 0 ? list : ['16:00'];
+          });
+
+          const primaryTime = privDays.length > 0 && cleanPrivTimes[privDays[0]]?.[0]
+            ? cleanPrivTimes[privDays[0]][0]
+            : (privTime.trim() || '16:00');
+
+          for (const studentId of selectedStudentIds) {
+            db.createPrivateLessonService(studentId, {
+              subject: privSubject.trim() || t('groupTypePrivate'),
+              sessionPrice: isPkg ? (Number(privPackagePrice) || 900) : (Number(privPrice) || 100),
+              hourlyRate: isHr ? (Number(privHourlyRate) || 150) : undefined,
+              billingType: privBillingMode as BillingType,
+              billingMode: privBillingMode,
+              packageSessionsCount: isPkg ? (Number(privPackageSessions) || 10) : undefined,
+              packagePrice: isPkg ? (Number(privPackagePrice) || 900) : undefined,
+              scheduleDays: privDays,
+              scheduleTime: primaryTime,
+              scheduleTimes: cleanPrivTimes,
+              roomOrLocation: privLocation,
+              startDate: cleanPeriod.startDate,
+              endDate: cleanPeriod.endDate,
+              vacationPeriods: hasPeriodPayload ? cleanPeriod.vacationPeriods : undefined,
+            });
+          }
+        } else {
+          const resolvedBillingMode: BillingMode =
+            billingMode === 'prepaid' || billingMode === 'postpaid'
+              ? perSessionSubMode
+              : billingMode;
+
+          const resolvedBillingType: BillingType = resolvedBillingMode;
+
+          for (const studentId of selectedStudentIds) {
+            db.enrollStudent(studentId, selectedGroupId, {
+              serviceType: selectedGroup?.type || 'group',
+              billingType: resolvedBillingType,
+              billingMode: resolvedBillingMode,
+              hourlyRate: resolvedBillingMode === 'hourly' ? (Number(groupHourlyRate) || 150) : undefined,
+              pricingType,
+              pricingValue,
+              customPrice: calculatedFinalPrice,
+              baseSessionsPerMonth: resolvedBillingMode === 'monthly' ? baseSessionsPerMonth : undefined,
+              packageSessionsCount: resolvedBillingMode === 'package' ? packageSessionsCount : undefined,
+              startDate: cleanPeriod.startDate,
+              endDate: cleanPeriod.endDate,
+              vacationPeriods: hasPeriodPayload ? cleanPeriod.vacationPeriods : undefined,
+              status: 'active',
+            });
+          }
+        }
       });
 
-      const primaryTime = privDays.length > 0 && cleanPrivTimes[privDays[0]]?.[0]
-        ? cleanPrivTimes[privDays[0]][0]
-        : (privTime.trim() || '16:00');
-
-      for (const studentId of selectedStudentIds) {
-        db.createPrivateLessonService(studentId, {
-          subject: privSubject.trim() || t('groupTypePrivate'),
-          sessionPrice: isPkg ? (Number(privPackagePrice) || 900) : (Number(privPrice) || 100),
-          hourlyRate: isHr ? (Number(privHourlyRate) || 150) : undefined,
-          billingType: privBillingMode as BillingType,
-          billingMode: privBillingMode,
-          packageSessionsCount: isPkg ? (Number(privPackageSessions) || 10) : undefined,
-          packagePrice: isPkg ? (Number(privPackagePrice) || 900) : undefined,
-          scheduleDays: privDays,
-          scheduleTime: primaryTime,
-          scheduleTimes: cleanPrivTimes,
-          roomOrLocation: privLocation,
-          startDate: cleanPeriod.startDate,
-          endDate: cleanPeriod.endDate,
-          vacationPeriods: hasPeriodPayload ? cleanPeriod.vacationPeriods : undefined,
-        });
-      }
-    } else {
-      if (!selectedGroupId) return;
-
-      const resolvedBillingMode: BillingMode = 
-        billingMode === 'prepaid' || billingMode === 'postpaid' 
-          ? perSessionSubMode 
-          : billingMode;
-
-      const resolvedBillingType: BillingType = resolvedBillingMode;
-
-      for (const studentId of selectedStudentIds) {
-        db.enrollStudent(studentId, selectedGroupId, {
-          serviceType: selectedGroup?.type || 'group',
-          billingType: resolvedBillingType,
-          billingMode: resolvedBillingMode,
-          hourlyRate: resolvedBillingMode === 'hourly' ? (Number(groupHourlyRate) || 150) : undefined,
-          pricingType,
-          pricingValue,
-          customPrice: calculatedFinalPrice,
-          baseSessionsPerMonth: resolvedBillingMode === 'monthly' ? baseSessionsPerMonth : undefined,
-          packageSessionsCount: resolvedBillingMode === 'package' ? packageSessionsCount : undefined,
-          startDate: cleanPeriod.startDate,
-          endDate: cleanPeriod.endDate,
-          vacationPeriods: hasPeriodPayload ? cleanPeriod.vacationPeriods : undefined,
-          status: 'active',
-        });
-      }
+      onEnrollmentComplete();
+      onClose();
+    } catch (err: any) {
+      console.error('[EnrollExistingStudentModal] Failed to save enrollment:', err);
+      setPeriodError(
+        err?.message ||
+          (isEn
+            ? 'Failed to save enrollment to device storage. Please retry.'
+            : 'تعذر حفظ القيد في ذاكرة الجهاز. يرجى المحاولة مرة أخرى.')
+      );
+    } finally {
+      setIsSaving(false);
     }
-
-    onEnrollmentComplete();
-    onClose();
   };
 
   return (
@@ -281,8 +298,8 @@ export const EnrollExistingStudentModal: React.FC<EnrollExistingStudentModalProp
           <button
             type="button"
             onClick={handleSave}
-            disabled={selectedStudentIds.length === 0 || (enrollmentKind === 'group' && !selectedGroupId)}
-            className="btn-orange flex-1"
+            disabled={isSaving || selectedStudentIds.length === 0 || (enrollmentKind === 'group' && !selectedGroupId)}
+            className="btn-orange flex-1 disabled:opacity-60"
           >
             <AppIcon name="check" size={16} weight="bold" />
             <span>{t('enrollSelectedStudentsBtn')}</span>

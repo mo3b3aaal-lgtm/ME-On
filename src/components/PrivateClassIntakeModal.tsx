@@ -555,11 +555,12 @@ export const PrivateClassIntakeModal: React.FC<PrivateClassIntakeModalProps> = (
           </button>
           <button
             type="button"
+            disabled={isSaving}
             onClick={() => {
               triggerLightHaptic();
               handleConfirm();
             }}
-            className={`flex-1 transition-all flex items-center justify-center gap-2 py-3 px-4 rounded-2xl font-black text-sm shadow-xs cursor-pointer active:scale-98 ${
+            className={`flex-1 transition-all flex items-center justify-center gap-2 py-3 px-4 rounded-2xl font-black text-sm shadow-xs cursor-pointer active:scale-98 disabled:opacity-60 disabled:cursor-wait ${
               attendanceStatus === 'absent_charged'
                 ? 'bg-rose-600 hover:bg-rose-700 text-white shadow-rose-200'
                 : attendanceStatus === 'absent_free'

@@ -15,6 +15,8 @@ import {
   saveCloudDataPackage,
   mergeCloudDataPackage,
   resetUserCloudData,
+  applySyncOperations,
+  getSyncDeltaSince,
   refreshSessionToken,
   ServerUser,
 } from "./server/db";
@@ -153,7 +155,7 @@ async function requireAuth(req: express.Request, res: express.Response, next: ex
     (req as any).user = user;
     next();
   } catch (err: any) {
-    console.error("Auth middleware error:", err);
+    console.error("Auth middleware error:", err?.message || "INTERNAL_AUTH_ERROR");
     return res.status(500).json({ success: false, error: "Internal authentication error" });
   }
 }
@@ -447,7 +449,7 @@ app.post("/api/sync/push", requireAuth, async (req, res) => {
     const result = await saveCloudDataPackage(authenticatedUserId, dataPackage);
     res.json({ success: true, lastSyncTime: result.lastSyncTime, stats: result.stats });
   } catch (error: any) {
-    console.error("Sync push error:", error);
+    console.error("Sync push error:", error?.message || "SYNC_PUSH_ERROR");
     const formatted = formatSyncRouteError(error, "Failed to push sync data");
     res.status(formatted.status).json({ success: false, errorCode: formatted.errorCode, error: formatted.error });
   }
@@ -464,7 +466,7 @@ app.get("/api/sync/pull", requireAuth, async (req, res) => {
 
     res.json({ success: true, hasCloudData: true, dataPackage: cloudData });
   } catch (error: any) {
-    console.error("Sync pull error:", error);
+    console.error("Sync pull error:", error?.message || "SYNC_PULL_ERROR");
     const formatted = formatSyncRouteError(error, "Failed to pull sync data");
     res.status(formatted.status).json({ success: false, errorCode: formatted.errorCode, error: formatted.error });
   }
@@ -481,7 +483,7 @@ app.get("/api/sync/pull/:userId", requireAuth, async (req, res) => {
 
     res.json({ success: true, hasCloudData: true, dataPackage: cloudData });
   } catch (error: any) {
-    console.error("Sync pull error:", error);
+    console.error("Sync pull error:", error?.message || "SYNC_PULL_ERROR");
     const formatted = formatSyncRouteError(error, "Failed to pull sync data");
     res.status(formatted.status).json({ success: false, errorCode: formatted.errorCode, error: formatted.error });
   }
@@ -500,7 +502,7 @@ app.post("/api/sync/merge", requireAuth, async (req, res) => {
     const result = await mergeCloudDataPackage(authenticatedUserId, dataPackage);
     res.json({ success: true, dataPackage: result.dataPackage, merged: result.merged });
   } catch (error: any) {
-    console.error("Sync merge error:", error);
+    console.error("Sync merge error:", error?.message || "SYNC_MERGE_ERROR");
     const formatted = formatSyncRouteError(error, "Failed to merge sync data");
     res.status(formatted.status).json({ success: false, errorCode: formatted.errorCode, error: formatted.error });
   }
@@ -521,8 +523,60 @@ app.post("/api/sync/reset", requireAuth, async (req, res) => {
       verifiedActiveSessions: result.verifiedActiveSessions,
     });
   } catch (error: any) {
-    console.error("Sync reset error:", error);
+    console.error("Sync reset error:", error?.message || "SYNC_RESET_ERROR");
     const formatted = formatSyncRouteError(error, "Failed to reset cloud sync data");
+    res.status(formatted.status).json({ success: false, errorCode: formatted.errorCode, error: formatted.error });
+  }
+});
+
+// 5. Incremental Transactional Operation Outbox Sync (Idempotent opId batch + delta response)
+app.post("/api/sync/ops", requireAuth, async (req, res) => {
+  try {
+    const authenticatedUserId = (req as any).user.id;
+    const ops = req.body?.ops;
+    const sinceSeq = Number(req.body?.sinceSeq || 0);
+
+    if (!Array.isArray(ops)) {
+      return res.status(400).json({
+        success: false,
+        errorCode: "INVALID_SYNC_OPS",
+        error: "Invalid sync ops payload: expected ops array",
+      });
+    }
+
+    const result = await applySyncOperations(authenticatedUserId, ops, sinceSeq);
+    res.json({
+      success: true,
+      ackedOpIds: result.ackedOpIds,
+      rejectedOps: result.rejectedOps,
+      serverSeq: result.serverSeq,
+      deltaRecords: result.deltaRecords,
+    });
+  } catch (error: any) {
+    console.error("Sync ops error:", error?.message || "SYNC_OPS_ERROR");
+    const formatted = formatSyncRouteError(error, "Failed to apply sync operations");
+    res.status(formatted.status).json({ success: false, errorCode: formatted.errorCode, error: formatted.error });
+  }
+});
+
+// 6. Incremental Server Delta Feed (Monotonic serverSeq cursor)
+app.get("/api/sync/delta", requireAuth, async (req, res) => {
+  try {
+    const authenticatedUserId = (req as any).user.id;
+    const sinceSeq = Number(req.query?.sinceSeq || 0);
+    const limit = Number(req.query?.limit || 250);
+
+    const delta = await getSyncDeltaSince(authenticatedUserId, sinceSeq, limit);
+    res.json({
+      success: true,
+      records: delta.records,
+      serverSeq: delta.serverSeq,
+      hasMore: delta.hasMore,
+      resetAllBefore: delta.resetAllBefore,
+    });
+  } catch (error: any) {
+    console.error("Sync delta error:", error?.message || "SYNC_DELTA_ERROR");
+    const formatted = formatSyncRouteError(error, "Failed to fetch sync deltas");
     res.status(formatted.status).json({ success: false, errorCode: formatted.errorCode, error: formatted.error });
   }
 });

@@ -101,7 +101,7 @@ export const QuickBehaviorLogModal: React.FC<QuickBehaviorLogModalProps> = ({
     setSelectedTag(null);
   };
 
-  const handleSubmit = (e?: React.FormEvent) => {
+  const handleSubmit = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
     if (isSubmitting || isSavedSuccess) return;
 
@@ -140,20 +140,25 @@ export const QuickBehaviorLogModal: React.FC<QuickBehaviorLogModalProps> = ({
       createdAt: new Date().toISOString(),
     };
 
-    db.saveBehaviorLog(newLog);
+    try {
+      await db.saveBehaviorLogAsync(newLog);
 
-    setIsSavedSuccess(true);
-    if (submitTimerRef.current !== null) {
-      clearTimeout(submitTimerRef.current);
-    }
-    submitTimerRef.current = setTimeout(() => {
-      submitTimerRef.current = null;
-      setIsSubmitting(false);
-      if (onSuccess) {
-        onSuccess(newLog);
+      setIsSavedSuccess(true);
+      if (submitTimerRef.current !== null) {
+        clearTimeout(submitTimerRef.current);
       }
-      onClose();
-    }, 650);
+      submitTimerRef.current = setTimeout(() => {
+        submitTimerRef.current = null;
+        setIsSubmitting(false);
+        if (onSuccess) {
+          onSuccess(newLog);
+        }
+        onClose();
+      }, 650);
+    } catch (err) {
+      console.error('[QuickBehaviorLogModal] Failed to persist behavior log:', err);
+      setIsSubmitting(false);
+    }
   };
 
   const filteredTags = PREDEFINED_BEHAVIOR_TAGS.filter((t) => {

@@ -128,7 +128,7 @@ export const GroupProfileModal: React.FC<GroupProfileModalProps> = ({
   const isPrivate = group.type === 'private';
   const billingLabel = getBillingModeLabel(group.billingType, group.billingMode);
 
-  const handleUnenrollStudent = (studentId: string, studentName: string) => {
+  const handleUnenrollStudent = async (studentId: string, studentName: string) => {
     const confirmed = window.confirm(
       isEn
         ? `Are you sure you want to remove ${studentName} from this group?`
@@ -137,21 +137,21 @@ export const GroupProfileModal: React.FC<GroupProfileModalProps> = ({
     if (confirmed) {
       const enr = enrollments.find((e) => e.studentId === studentId);
       if (enr) {
-        db.removeEnrollment(enr.id);
+        await db.removeEnrollmentAsync(enr.id);
         setGroupDataVersion((v) => v + 1);
         onDataChanged();
       }
     }
   };
 
-  const handleDeleteGroup = () => {
+  const handleDeleteGroup = async () => {
     const confirmed = window.confirm(
       isEn
         ? `Are you sure you want to delete group "${group.name}"? Past recorded sessions and financials will remain preserved.`
         : `هل أنت متأكد من حذف المجموعة "${group.name}"؟ الحصص المسجلة مسبقاً والماليات ستبقى محفوظة.`
     );
     if (confirmed) {
-      db.deleteGroup(group.id);
+      await db.deleteGroupAsync(group.id);
       onDataChanged();
       onClose();
     }

@@ -106,10 +106,12 @@ export const AddEditStudentModal: React.FC<AddEditStudentModalProps> = ({
   const [isPeriodTouched, setIsPeriodTouched] = useState(false);
   const [periodFormError, setPeriodFormError] = useState<string | null>(null);
   const [saveError, setSaveError] = useState<string | null>(null);
+  const [isSaving, setIsSaving] = useState(false);
 
   useEffect(() => {
     setPeriodFormError(null);
     setSaveError(null);
+    setIsSaving(false);
     setIsPeriodTouched(false);
 
     if (editingStudent) {
@@ -318,9 +320,9 @@ export const AddEditStudentModal: React.FC<AddEditStudentModalProps> = ({
     }
   };
 
-  const handleSave = (e?: React.FormEvent) => {
+  const handleSave = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
-    if (!name.trim()) return;
+    if (!name.trim() || isSaving) return;
 
     const isIndependentBoth = subscriptionMode === 'both' && periodScopeMode === 'independent';
 
@@ -430,162 +432,165 @@ export const AddEditStudentModal: React.FC<AddEditStudentModalProps> = ({
     };
 
     setSaveError(null);
+    setIsSaving(true);
     try {
-      // Save Student Record
-      db.saveStudent(studentData);
+      await db.runBatchAsync(() => {
+        // Save Student Record
+        db.saveStudent(studentData);
 
-    // Sync Enrollments
-    if (!editingStudent) {
-      // 1. Group enrollments
-      if (subscriptionMode === 'group' || subscriptionMode === 'both') {
-        selectedGroupIds.forEach((groupId) => {
-          const group = allGroups.find((g) => g.id === groupId);
-          const defaultPrice = group ? group.defaultPrice : 0;
-          const billingType = group ? group.billingType : 'monthly';
-          db.enrollStudent(studentData.id, groupId, {
-            serviceType: 'group',
-            billingType,
-            billingMode: group?.billingMode || (billingType as any),
-            customPrice: defaultPrice,
-            scheduleDays: canonicalDays.length > 0 ? canonicalDays : undefined,
-            scheduleTimes: canonicalDays.length > 0 ? validTimesMap : undefined,
-            startDate: cleanGroup.startDate,
-            endDate: cleanGroup.endDate,
-            vacationPeriods: hasGroupPeriodPayload ? cleanGroup.vacationPeriods : undefined,
-            status: 'active',
-          });
-        });
-      }
+        // Sync Enrollments
+        if (!editingStudent) {
+          // 1. Group enrollments
+          if (subscriptionMode === 'group' || subscriptionMode === 'both') {
+            selectedGroupIds.forEach((groupId) => {
+              const group = allGroups.find((g) => g.id === groupId);
+              const defaultPrice = group ? group.defaultPrice : 0;
+              const billingType = group ? group.billingType : 'monthly';
+              db.enrollStudent(studentData.id, groupId, {
+                serviceType: 'group',
+                billingType,
+                billingMode: group?.billingMode || (billingType as any),
+                customPrice: defaultPrice,
+                scheduleDays: canonicalDays.length > 0 ? canonicalDays : undefined,
+                scheduleTimes: canonicalDays.length > 0 ? validTimesMap : undefined,
+                startDate: cleanGroup.startDate,
+                endDate: cleanGroup.endDate,
+                vacationPeriods: hasGroupPeriodPayload ? cleanGroup.vacationPeriods : undefined,
+                status: 'active',
+              });
+            });
+          }
 
-      // 2. Private Lesson Service (strictly isolated — never creates a Group)
-      if (subscriptionMode === 'private' || subscriptionMode === 'both') {
-        db.createPrivateLessonService(studentData.id, {
-          subject: privateSubject.trim() || 'درس خاص',
-          sessionPrice: privateBillingMode === 'package' ? (privatePackagePrice || 800) : (privatePrice || 100),
-          hourlyRate: privateBillingMode === 'hourly' ? (privateHourlyRate || 150) : undefined,
-          billingType: privateBillingMode as BillingType,
-          billingMode: privateBillingMode,
-          packageSessionsCount: privateBillingMode === 'package' ? (privatePackageSessions || 8) : undefined,
-          packagePrice: privateBillingMode === 'package' ? (privatePackagePrice || 800) : undefined,
-          scheduleDays: canonicalDays.length > 0 ? canonicalDays : ['saturday'],
-          scheduleTime: primaryScheduleTime,
-          scheduleTimes: canonicalDays.length > 0 ? validTimesMap : undefined,
-          roomOrLocation: privateLocation,
-          startDate: cleanPrivate.startDate,
-          endDate: cleanPrivate.endDate,
-          vacationPeriods: hasPrivatePeriodPayload ? cleanPrivate.vacationPeriods : undefined,
-        });
-      }
-    } else {
-      // If editing, sync group enrollments
-      const currentEnrollments = db.getStudentEnrollments(studentData.id);
-      const currentGroupEnrs = currentEnrollments.filter((e) => {
-        const g = allGroups.find((grp) => grp.id === e.groupId);
-        return g && g.type !== 'private' && e.serviceType !== 'private';
-      });
-      const currentGroupIds = currentGroupEnrs.map((e) => e.groupId);
-
-      // Add newly selected groups
-      selectedGroupIds.forEach((groupId) => {
-        if (!currentGroupIds.includes(groupId)) {
-          const group = allGroups.find((g) => g.id === groupId);
-          const defaultPrice = group ? group.defaultPrice : 0;
-          const billingType = group ? group.billingType : 'monthly';
-          db.enrollStudent(studentData.id, groupId, {
-            serviceType: 'group',
-            billingType,
-            billingMode: group?.billingMode || (billingType as any),
-            customPrice: defaultPrice,
-            scheduleDays: canonicalDays.length > 0 ? canonicalDays : undefined,
-            scheduleTimes: canonicalDays.length > 0 ? validTimesMap : undefined,
-            startDate: cleanGroup.startDate,
-            endDate: cleanGroup.endDate,
-            vacationPeriods: hasGroupPeriodPayload ? cleanGroup.vacationPeriods : undefined,
-            status: 'active',
-          });
-        }
-      });
-
-      // Remove unselected groups
-      currentGroupEnrs.forEach((enr) => {
-        if (!selectedGroupIds.includes(enr.groupId)) {
-          db.removeEnrollment(enr.id);
-        }
-      });
-
-      // Update remaining active group enrollments with the updated student schedule & touched period
-      const updatedEnrollments = db.getStudentEnrollments(studentData.id);
-      updatedEnrollments.forEach((enr) => {
-        const grp = enr.groupId ? allGroups.find((g) => g.id === enr.groupId) : undefined;
-        const isPriv = enr.serviceType === 'private' || grp?.type === 'private';
-        if (!isPriv) {
-          db.updateEnrollment({
-            ...enr,
-            ...(canonicalDays.length > 0
-              ? {
-                  scheduleDays: canonicalDays,
-                  scheduleTimes: validTimesMap,
-                }
-              : {}),
-            ...(isPeriodTouched
-              ? {
-                  startDate: cleanGroup.startDate,
-                  endDate: cleanGroup.endDate,
-                  vacationPeriods: cleanGroup.vacationPeriods,
-                }
-              : {}),
-            updatedAt: new Date().toISOString(),
-          });
-        }
-      });
-
-      // Sync private lesson enrollment if student has private enrollment or selected private mode
-      const privEnr = updatedEnrollments.find((e) => e.serviceType === 'private');
-      if (subscriptionMode === 'private' || subscriptionMode === 'both') {
-        if (privEnr) {
-          db.updateEnrollment({
-            ...privEnr,
-            subject: privateSubject || privEnr.subject,
-            roomOrLocation: privateLocation,
-            customPrice: privateBillingMode === 'package' ? (privatePackagePrice || 800) : (privatePrice || 100),
-            hourlyRate: privateBillingMode === 'hourly' ? (privateHourlyRate || 150) : undefined,
-            billingType: privateBillingMode as BillingType,
-            billingMode: privateBillingMode,
-            packageSessionsCount: privateBillingMode === 'package' ? (privatePackageSessions || 8) : undefined,
-            packagePrice: privateBillingMode === 'package' ? (privatePackagePrice || 800) : undefined,
-            scheduleDays: canonicalDays.length > 0 ? canonicalDays : privEnr.scheduleDays,
-            scheduleTimes: canonicalDays.length > 0 ? validTimesMap : privEnr.scheduleTimes,
-            ...(isPeriodTouched
-              ? {
-                  startDate: cleanPrivate.startDate,
-                  endDate: cleanPrivate.endDate,
-                  vacationPeriods: cleanPrivate.vacationPeriods,
-                }
-              : {}),
-            updatedAt: new Date().toISOString(),
-          });
+          // 2. Private Lesson Service (strictly isolated — never creates a Group)
+          if (subscriptionMode === 'private' || subscriptionMode === 'both') {
+            db.createPrivateLessonService(studentData.id, {
+              subject: privateSubject.trim() || 'درس خاص',
+              sessionPrice: privateBillingMode === 'package' ? (privatePackagePrice || 800) : (privatePrice || 100),
+              hourlyRate: privateBillingMode === 'hourly' ? (privateHourlyRate || 150) : undefined,
+              billingType: privateBillingMode as BillingType,
+              billingMode: privateBillingMode,
+              packageSessionsCount: privateBillingMode === 'package' ? (privatePackageSessions || 8) : undefined,
+              packagePrice: privateBillingMode === 'package' ? (privatePackagePrice || 800) : undefined,
+              scheduleDays: canonicalDays.length > 0 ? canonicalDays : ['saturday'],
+              scheduleTime: primaryScheduleTime,
+              scheduleTimes: canonicalDays.length > 0 ? validTimesMap : undefined,
+              roomOrLocation: privateLocation,
+              startDate: cleanPrivate.startDate,
+              endDate: cleanPrivate.endDate,
+              vacationPeriods: hasPrivatePeriodPayload ? cleanPrivate.vacationPeriods : undefined,
+            });
+          }
         } else {
-          db.createPrivateLessonService(studentData.id, {
-            subject: privateSubject.trim() || 'درس خاص',
-            sessionPrice: privateBillingMode === 'package' ? (privatePackagePrice || 800) : (privatePrice || 100),
-            hourlyRate: privateBillingMode === 'hourly' ? (privateHourlyRate || 150) : undefined,
-            billingType: privateBillingMode as BillingType,
-            billingMode: privateBillingMode,
-            packageSessionsCount: privateBillingMode === 'package' ? (privatePackageSessions || 8) : undefined,
-            packagePrice: privateBillingMode === 'package' ? (privatePackagePrice || 800) : undefined,
-            scheduleDays: canonicalDays.length > 0 ? canonicalDays : ['saturday'],
-            scheduleTime: primaryScheduleTime,
-            scheduleTimes: canonicalDays.length > 0 ? validTimesMap : undefined,
-            roomOrLocation: privateLocation,
-            startDate: cleanPrivate.startDate,
-            endDate: cleanPrivate.endDate,
-            vacationPeriods: hasPrivatePeriodPayload ? cleanPrivate.vacationPeriods : undefined,
+          // If editing, sync group enrollments
+          const currentEnrollments = db.getStudentEnrollments(studentData.id);
+          const currentGroupEnrs = currentEnrollments.filter((e) => {
+            const g = allGroups.find((grp) => grp.id === e.groupId);
+            return g && g.type !== 'private' && e.serviceType !== 'private';
           });
+          const currentGroupIds = currentGroupEnrs.map((e) => e.groupId);
+
+          // Add newly selected groups
+          selectedGroupIds.forEach((groupId) => {
+            if (!currentGroupIds.includes(groupId)) {
+              const group = allGroups.find((g) => g.id === groupId);
+              const defaultPrice = group ? group.defaultPrice : 0;
+              const billingType = group ? group.billingType : 'monthly';
+              db.enrollStudent(studentData.id, groupId, {
+                serviceType: 'group',
+                billingType,
+                billingMode: group?.billingMode || (billingType as any),
+                customPrice: defaultPrice,
+                scheduleDays: canonicalDays.length > 0 ? canonicalDays : undefined,
+                scheduleTimes: canonicalDays.length > 0 ? validTimesMap : undefined,
+                startDate: cleanGroup.startDate,
+                endDate: cleanGroup.endDate,
+                vacationPeriods: hasGroupPeriodPayload ? cleanGroup.vacationPeriods : undefined,
+                status: 'active',
+              });
+            }
+          });
+
+          // Remove unselected groups
+          currentGroupEnrs.forEach((enr) => {
+            if (!selectedGroupIds.includes(enr.groupId)) {
+              db.removeEnrollment(enr.id);
+            }
+          });
+
+          // Update remaining active group enrollments with the updated student schedule & touched period
+          const updatedEnrollments = db.getStudentEnrollments(studentData.id);
+          updatedEnrollments.forEach((enr) => {
+            const grp = enr.groupId ? allGroups.find((g) => g.id === enr.groupId) : undefined;
+            const isPriv = enr.serviceType === 'private' || grp?.type === 'private';
+            if (!isPriv) {
+              db.updateEnrollment({
+                ...enr,
+                ...(canonicalDays.length > 0
+                  ? {
+                      scheduleDays: canonicalDays,
+                      scheduleTimes: validTimesMap,
+                    }
+                  : {}),
+                ...(isPeriodTouched
+                  ? {
+                      startDate: cleanGroup.startDate,
+                      endDate: cleanGroup.endDate,
+                      vacationPeriods: cleanGroup.vacationPeriods,
+                    }
+                  : {}),
+                updatedAt: new Date().toISOString(),
+              });
+            }
+          });
+
+          // Sync private lesson enrollment if student has private enrollment or selected private mode
+          const privEnr = updatedEnrollments.find((e) => e.serviceType === 'private');
+          if (subscriptionMode === 'private' || subscriptionMode === 'both') {
+            if (privEnr) {
+              db.updateEnrollment({
+                ...privEnr,
+                subject: privateSubject || privEnr.subject,
+                roomOrLocation: privateLocation,
+                customPrice: privateBillingMode === 'package' ? (privatePackagePrice || 800) : (privatePrice || 100),
+                hourlyRate: privateBillingMode === 'hourly' ? (privateHourlyRate || 150) : undefined,
+                billingType: privateBillingMode as BillingType,
+                billingMode: privateBillingMode,
+                packageSessionsCount: privateBillingMode === 'package' ? (privatePackageSessions || 8) : undefined,
+                packagePrice: privateBillingMode === 'package' ? (privatePackagePrice || 800) : undefined,
+                scheduleDays: canonicalDays.length > 0 ? canonicalDays : privEnr.scheduleDays,
+                scheduleTimes: canonicalDays.length > 0 ? validTimesMap : privEnr.scheduleTimes,
+                ...(isPeriodTouched
+                  ? {
+                      startDate: cleanPrivate.startDate,
+                      endDate: cleanPrivate.endDate,
+                      vacationPeriods: cleanPrivate.vacationPeriods,
+                    }
+                  : {}),
+                updatedAt: new Date().toISOString(),
+              });
+            } else {
+              db.createPrivateLessonService(studentData.id, {
+                subject: privateSubject.trim() || 'درس خاص',
+                sessionPrice: privateBillingMode === 'package' ? (privatePackagePrice || 800) : (privatePrice || 100),
+                hourlyRate: privateBillingMode === 'hourly' ? (privateHourlyRate || 150) : undefined,
+                billingType: privateBillingMode as BillingType,
+                billingMode: privateBillingMode,
+                packageSessionsCount: privateBillingMode === 'package' ? (privatePackageSessions || 8) : undefined,
+                packagePrice: privateBillingMode === 'package' ? (privatePackagePrice || 800) : undefined,
+                scheduleDays: canonicalDays.length > 0 ? canonicalDays : ['saturday'],
+                scheduleTime: primaryScheduleTime,
+                scheduleTimes: canonicalDays.length > 0 ? validTimesMap : undefined,
+                roomOrLocation: privateLocation,
+                startDate: cleanPrivate.startDate,
+                endDate: cleanPrivate.endDate,
+                vacationPeriods: hasPrivatePeriodPayload ? cleanPrivate.vacationPeriods : undefined,
+              });
+            }
+          } else if (subscriptionMode === 'group' && privEnr) {
+            db.removeEnrollment(privEnr.id);
+          }
         }
-      } else if (subscriptionMode === 'group' && privEnr) {
-        db.removeEnrollment(privEnr.id);
-      }
-    }
+      });
 
       triggerSuccessHaptic();
       onSaveComplete(studentData);
@@ -598,6 +603,8 @@ export const AddEditStudentModal: React.FC<AddEditStudentModalProps> = ({
             ? 'Failed to save student to device storage. Please free space and try again.'
             : 'تعذر حفظ بيانات الطالب في ذاكرة الجهاز. يرجى تفريغ مساحة تخزين والمحاولة مرة أخرى.')
       );
+    } finally {
+      setIsSaving(false);
     }
   };
 
@@ -630,8 +637,9 @@ export const AddEditStudentModal: React.FC<AddEditStudentModalProps> = ({
           <button
             type="submit"
             form="add-student-form"
+            disabled={isSaving}
             onClick={() => triggerLightHaptic()}
-            className="btn-orange flex-1 cursor-pointer"
+            className="btn-orange flex-1 cursor-pointer disabled:opacity-60 disabled:cursor-wait"
           >
             <AppIcon name="check" size={16} weight="bold" />
             <span>{editingStudent ? t('saveChanges') : t('save')}</span>

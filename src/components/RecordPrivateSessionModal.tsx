@@ -342,68 +342,70 @@ export const RecordPrivateSessionModal: React.FC<RecordPrivateSessionModalProps>
     };
   }, [isPackage, finSummary, sessionCount, packageSessionsCount, isCharged]);
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!student) return;
+    if (!student || isSubmitting) return;
 
     const count = isHourly ? 1 : Math.max(0.5, Number(sessionCount) || 1);
     setSubmitError(null);
     setIsSubmitting(true);
 
     try {
-      let targetGroupId = activeGroup?.id || '';
-      let targetEnrollmentId = activeEnrollment?.id;
-
-      if (!targetEnrollmentId) {
-        const privEnrs = db.getStudentPrivateEnrollments(student.id);
-        if (privEnrs.length > 0) {
-          targetEnrollmentId = privEnrs[0].enrollment.id;
-          targetGroupId = privEnrs[0].group?.id || '';
-        } else {
-          const created = db.createPrivateLessonService(student.id, {
-            subject: isEn ? 'Private Subject' : 'مادة الدرس الخاص',
-            sessionPrice: 100,
-            billingType: 'prepaid',
-            billingMode: 'prepaid',
-          });
-          targetGroupId = created.group?.id || '';
-          targetEnrollmentId = created.enrollment.id;
-        }
-      }
-
-      const finalReason =
-        attendanceType === 'absent_free' || attendanceType === 'cancelled'
-          ? absenceReason === (isEn ? 'Other Reason' : 'سبب آخر')
-            ? customReason.trim() || (isEn ? 'Other Reason' : 'سبب آخر')
-            : absenceReason
-          : undefined;
-
-      // Save to Smart Memory
       const qtyToSave = isHourly ? hours : sessionCount;
+      await db.runBatchAsync(() => {
+        let targetGroupId = activeGroup?.id || '';
+        let targetEnrollmentId = activeEnrollment?.id;
+
+        if (!targetEnrollmentId) {
+          const privEnrs = db.getStudentPrivateEnrollments(student.id);
+          if (privEnrs.length > 0) {
+            targetEnrollmentId = privEnrs[0].enrollment.id;
+            targetGroupId = privEnrs[0].group?.id || '';
+          } else {
+            const created = db.createPrivateLessonService(student.id, {
+              subject: isEn ? 'Private Subject' : 'مادة الدرس الخاص',
+              sessionPrice: 100,
+              billingType: 'prepaid',
+              billingMode: 'prepaid',
+            });
+            targetGroupId = created.group?.id || '';
+            targetEnrollmentId = created.enrollment.id;
+          }
+        }
+
+        const finalReason =
+          attendanceType === 'absent_free' || attendanceType === 'cancelled'
+            ? absenceReason === (isEn ? 'Other Reason' : 'سبب آخر')
+              ? customReason.trim() || (isEn ? 'Other Reason' : 'سبب آخر')
+              : absenceReason
+            : undefined;
+
+        db.recordPrivateSessionsForStudent({
+          studentId: student.id,
+          enrollmentId: targetEnrollmentId,
+          groupId: targetGroupId,
+          date: date || todayStr,
+          startTime: startTime || '16:00',
+          sessionCount: isHourly ? 1 : count,
+          hours: isHourly ? hours : undefined,
+          hourlyRate: isHourly ? hourlyRate : undefined,
+          attendanceStatus: attendanceType,
+          isCharged,
+          absenceReason: finalReason,
+          sessionStatus: attendanceType === 'cancelled' ? 'cancelled' : 'completed',
+          title: title.trim() || undefined,
+          notes: notes.trim() || undefined,
+          behaviorRating,
+          homeworkRating,
+        });
+      });
+
+      // Save to Smart Memory only after durable persistence succeeds
       if (memoryStorageKey && typeof window !== 'undefined' && qtyToSave > 0) {
         try {
           localStorage.setItem(memoryStorageKey, String(qtyToSave));
         } catch (e) {}
       }
-
-      db.recordPrivateSessionsForStudent({
-        studentId: student.id,
-        enrollmentId: targetEnrollmentId,
-        groupId: targetGroupId,
-        date: date || todayStr,
-        startTime: startTime || '16:00',
-        sessionCount: isHourly ? 1 : count,
-        hours: isHourly ? hours : undefined,
-        hourlyRate: isHourly ? hourlyRate : undefined,
-        attendanceStatus: attendanceType,
-        isCharged,
-        absenceReason: finalReason,
-        sessionStatus: attendanceType === 'cancelled' ? 'cancelled' : 'completed',
-        title: title.trim() || undefined,
-        notes: notes.trim() || undefined,
-        behaviorRating,
-        homeworkRating,
-      });
 
       if (typeof onSaveComplete === 'function') {
         onSaveComplete();

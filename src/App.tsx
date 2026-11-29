@@ -250,14 +250,14 @@ export default function App() {
   const { popTopModal } = useModalActions();
   const hasOpenModals = useHasOpenModals();
 
-  // Animated Splash Screen
+  // Animated Splash Screen & Durable SQLite Initialization Gate
   const [showSplash, setShowSplash] = useState(true);
+  const [isDbReady, setIsDbReady] = useState(false);
 
   // Navigation & Lazy-Mounted Panel Retention (preserves state, memo caches & scroll position)
   const [activeTab, setActiveTab] = useState<ActiveTab>('dashboard');
   const activeTabRef = useRef<ActiveTab>(activeTab);
   activeTabRef.current = activeTab;
-
   const [studentsSegment, setStudentsSegment] = useState<'students' | 'groups'>('students');
   const studentsSegmentRef = useRef<'students' | 'groups'>(studentsSegment);
   studentsSegmentRef.current = studentsSegment;
@@ -667,9 +667,20 @@ export default function App() {
             createdAt: nowIso,
             updatedAt: nowIso,
           };
-          db.saveSession(newGroupSession);
-          refreshData();
-          attendanceModal.open(newGroupSession);
+          db.saveSessionAsync(newGroupSession)
+            .then(() => {
+              refreshData();
+              attendanceModal.open(newGroupSession);
+            })
+            .catch((err) => {
+              console.error('[App] Failed to persist notification group session:', err);
+              setNavToast({
+                message: isEnRef.current
+                  ? 'Failed to save session to device storage.'
+                  : 'تعذر حفظ الحصة في ذاكرة الجهاز.',
+                type: 'error',
+              });
+            });
           return;
         }
 
@@ -714,7 +725,7 @@ export default function App() {
   );
 
   const handleConfirmAppPrivateIntake = useCallback(
-    (result: PrivateClassIntakeResult) => {
+    async (result: PrivateClassIntakeResult) => {
       if (!appPrivateIntakeTarget) return;
       const { student, enrollment, session: existingSession, dateStr, rawTime } = appPrivateIntakeTarget;
 
@@ -786,15 +797,17 @@ export default function App() {
       };
 
       try {
-        db.saveAttendanceBatch(session.id, [record]);
-        db.saveSession({
-          ...session,
-          status: 'completed',
-          sessionUnits: isHourly ? undefined : result.sessionUnits,
-          hours: isHourly ? result.hours : undefined,
-          pricePerStudent: result.pricePerStudent,
-          notes: result.notes !== undefined ? result.notes : session.notes,
-        });
+        await db.commitAttendanceAndSessionAsync(
+          {
+            ...session,
+            status: 'completed',
+            sessionUnits: isHourly ? undefined : result.sessionUnits,
+            hours: isHourly ? result.hours : undefined,
+            pricePerStudent: result.pricePerStudent,
+            notes: result.notes !== undefined ? result.notes : session.notes,
+          },
+          [record]
+        );
 
         setAppPrivateIntakeTarget(null);
         refreshData();
@@ -841,10 +854,28 @@ export default function App() {
     };
   }, [isEn, navigateWithMotion, handleNotificationTargetNavigation]);
 
-  // Process any pending resets on startup or network recovery
+  // Boot durable SQLite database first, hydrate session & domain state, then process pending resets
   useEffect(() => {
-    db.processPendingResets().catch(() => {});
-  }, []);
+    let active = true;
+    (async () => {
+      try {
+        await db.initLocalDatabase();
+      } catch (err) {
+        console.error('[App] SQLite boot failed, continuing with available fallback store:', err);
+      } finally {
+        if (active) {
+          const bootedUser = db.getCurrentSession();
+          setCurrentUser(bootedUser);
+          refreshData();
+          setIsDbReady(true);
+          db.processPendingResets().catch(() => {});
+        }
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, [refreshData]);
 
   // Turn the 2.2s splash window into a staggered idle pre-warmer for lazy chunks, caches & neighbor tabs
   useEffect(() => {
@@ -936,8 +967,9 @@ export default function App() {
     [refreshData]
   );
 
-  const handleLogout = useCallback(() => {
+  const handleLogout = useCallback(async () => {
     db.logout();
+    await db.flushPendingWrites().catch(() => {});
     setCurrentUser(null);
     setVisitedPanels(INITIAL_VISITED_PANELS);
     setPeekingTab(null);
@@ -1335,8 +1367,8 @@ export default function App() {
       className="min-h-screen bg-page md:bg-mint flex items-center justify-center p-0 md:p-4 lg:p-6 select-none font-sans text-navy"
       dir={isRTL ? 'rtl' : 'ltr'}
     >
-      {/* Animated Splash Screen Experience */}
-      {showSplash && (
+      {/* Animated Splash Screen Experience (stays visible until local SQLite DB is hydrated) */}
+      {(showSplash || !isDbReady) && (
         <SplashScreen onComplete={handleSplashComplete} autoDismissMs={2200} />
       )}
 
@@ -1347,7 +1379,9 @@ export default function App() {
 
         {/* Main Screen Body */}
         <main className="flex-1 flex flex-col overflow-hidden relative bg-page">
-          {!currentUser ? (
+          {!isDbReady ? (
+            <div className="flex-1 bg-page" />
+          ) : !currentUser ? (
             <AuthView onLoginSuccess={handleLoginSuccess} />
           ) : (
             <div ref={stageRef} {...swipeBind} className="tab-stage">

@@ -340,48 +340,6 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     };
   };
 
-  const getOrCreateSessionForSchedule = (item: ScheduledClassItem): Session => {
-    const existing = findSessionForScheduleItem(item);
-    if (existing) return existing;
-
-    const group = item.groupId ? groups.find((g) => g.id === item.groupId) : undefined;
-    const timeInfo = parseLocalTimeToStandard(item.rawTime);
-    const rawStartTime = timeInfo.normalizedTime;
-    const [h, m] = rawStartTime.split(':').map(Number);
-    const endH = !isNaN(h) ? (h + 1) % 24 : 17;
-    const endTime = `${String(endH).padStart(2, '0')}:${String(!isNaN(m) ? m : 0).padStart(2, '0')}`;
-
-    // Deterministic ID prevents creating multiple duplicate records for the same scheduled occurrence
-    const deterministicEntityKey = item.isPrivate
-      ? `stu_${item.studentId || 'priv'}`
-      : `grp_${item.groupId || 'academic'}`;
-    const deterministicId = `sess_${todayStr}_${deterministicEntityKey}_${timeInfo.sortMinutes}`;
-
-    const existingById = sessions.find((s) => s.id === deterministicId) || db.getSessionById(deterministicId);
-    if (existingById) return existingById;
-
-    const newSession: Session = {
-      id: deterministicId,
-      groupId: item.groupId || '',
-      studentId: item.studentId,
-      enrollmentId: item.enrollmentId,
-      title: item.isPrivate ? `${isEn ? 'Private Lesson' : 'درس خاص'} - ${item.studentName}` : item.groupName,
-      date: todayStr,
-      startTime: rawStartTime,
-      endTime,
-      dayName: item.dayName,
-      month: parts.month,
-      year: parts.year,
-      status: 'scheduled',
-      pricePerStudent: group?.defaultPrice || 100,
-      createdAt: new Date().toISOString(),
-      updatedAt: new Date().toISOString(),
-    };
-
-    db.saveSession(newSession);
-    return newSession;
-  };
-
   const [privateIntakeTarget, setPrivateIntakeTarget] = useState<{
     item?: ScheduledClassItem;
     session?: Session;
@@ -445,7 +403,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   // Centralized session tap router:
   // - Private lessons ALWAYS route to PrivateClassIntakeModal without saving uncommitted sessions to DB
   // - Genuine group sessions route to group attendance modal (RecordAttendanceModal)
-  const handleSessionCardClick = useCallback((
+  const handleSessionCardClick = useCallback(async (
     itemOrSession: ScheduledClassItem | Session,
     persistedSession?: Session
   ) => {
@@ -481,22 +439,35 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       if (existingSession) {
         onOpenAttendanceModal(existingSession);
       } else if (scheduleItem) {
-        const session = getOrCreateSessionForSchedule(scheduleItem);
-        onOpenAttendanceModal(session);
+        try {
+          const session = buildVirtualSessionForSchedule(scheduleItem);
+          const persisted = db.getSessionById(session.id) || session;
+          if (!db.getSessionById(session.id)) {
+            await db.saveSessionAsync(persisted);
+            onDataChanged?.();
+          }
+          onOpenAttendanceModal(persisted);
+        } catch (err: any) {
+          console.error('[DashboardView] Failed to persist scheduled group session:', err);
+          showQuickFeedback(
+            err?.message || (isEn ? 'Failed to open session.' : 'تعذر فتح الحصة وحفظها محلياً.'),
+            'error'
+          );
+        }
       }
     }
-  }, [isAppointmentPrivate, students, findSessionForScheduleItem, onOpenAttendanceModal, getOrCreateSessionForSchedule]);
+  }, [isAppointmentPrivate, students, findSessionForScheduleItem, onOpenAttendanceModal, buildVirtualSessionForSchedule, onDataChanged, showQuickFeedback, isEn]);
 
-  const handleMarkAllPresent = useCallback((item: ScheduledClassItem) => {
+  const handleMarkAllPresent = useCallback(async (item: ScheduledClassItem) => {
     // If it is a private lesson, open PrivateClassIntakeModal to ask the teacher what the intake was
     if (isAppointmentPrivate(item)) {
-      handleSessionCardClick(item);
+      await handleSessionCardClick(item);
       return;
     }
 
     try {
       // Standard Group Logic (filtering roster to students active today)
-      const session = getOrCreateSessionForSchedule(item);
+      const session = findSessionForScheduleItem(item) || buildVirtualSessionForSchedule(item);
       const groupStudents = db.getGroupStudents(item.groupId, todayStr);
 
       const attendanceRecords: Attendance[] = groupStudents.map((st) => {
@@ -514,10 +485,12 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         };
       });
 
-      db.saveAttendanceBatch(session.id, attendanceRecords);
-      if (session.status !== 'completed' && session.status !== 'cancelled') {
-        db.saveSession({ ...session, status: 'completed' });
-      }
+      const updatedSession: Session =
+        session.status !== 'completed' && session.status !== 'cancelled'
+          ? { ...session, status: 'completed' }
+          : session;
+
+      await db.commitAttendanceAndSessionAsync(updatedSession, attendanceRecords);
       showQuickFeedback(
         isEn
           ? `Marked all present for ${item.groupName}`
@@ -534,9 +507,9 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         'error'
       );
     }
-  }, [isAppointmentPrivate, handleSessionCardClick, getOrCreateSessionForSchedule, enrollments, isEn, onDataChanged, todayStr, showQuickFeedback]);
+  }, [isAppointmentPrivate, handleSessionCardClick, findSessionForScheduleItem, buildVirtualSessionForSchedule, enrollments, isEn, onDataChanged, todayStr, showQuickFeedback]);
 
-  const handleQuickStudentAttendance = (
+  const handleQuickStudentAttendance = async (
     item: ScheduledClassItem,
     studentId: string,
     status: AttendanceStatus,
@@ -544,12 +517,12 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   ) => {
     // If it is a private lesson and marked present, ask for intake
     if (isAppointmentPrivate(item) && status === 'present') {
-      handleSessionCardClick(item);
+      await handleSessionCardClick(item);
       return;
     }
 
     try {
-      const session = getOrCreateSessionForSchedule(item);
+      const session = findSessionForScheduleItem(item) || buildVirtualSessionForSchedule(item);
       const enr = enrollments.find(
         (e) => e.studentId === studentId && (e.groupId === item.groupId || e.id === item.enrollmentId)
       );
@@ -566,10 +539,12 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         recordedAt: existingAtt?.recordedAt || new Date().toISOString(),
       };
 
-      db.saveAttendanceBatch(session.id, [record]);
-      if (session.status !== 'completed' && session.status !== 'cancelled') {
-        db.saveSession({ ...session, status: 'completed' });
-      }
+      const updatedSession: Session =
+        session.status !== 'completed' && session.status !== 'cancelled'
+          ? { ...session, status: 'completed' }
+          : session;
+
+      await db.commitAttendanceAndSessionAsync(updatedSession, [record]);
       showQuickFeedback(isEn ? 'Attendance status updated' : 'تم تحديث حالة الحضور');
       onDataChanged?.();
     } catch (err: any) {
@@ -584,11 +559,11 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     }
   };
 
-  const handleConfirmPrivateIntake = (result: PrivateClassIntakeResult) => {
+  const handleConfirmPrivateIntake = async (result: PrivateClassIntakeResult) => {
     if (!privateIntakeTarget) return;
     const { item, session: targetSession, studentId } = privateIntakeTarget;
     try {
-      const session = targetSession || (item ? getOrCreateSessionForSchedule(item) : null);
+      const session = targetSession || (item ? (findSessionForScheduleItem(item) || buildVirtualSessionForSchedule(item)) : null);
       if (!session) return;
       const enr =
         enrollments.find(
@@ -627,15 +602,17 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         recordedAt: existingAtt?.recordedAt || new Date().toISOString(),
       };
 
-      db.saveAttendanceBatch(session.id, [record]);
-      db.saveSession({
-        ...session,
-        status: 'completed',
-        sessionUnits: isHourly ? undefined : result.sessionUnits,
-        hours: isHourly ? result.hours : undefined,
-        pricePerStudent: result.pricePerStudent,
-        notes: result.notes !== undefined ? result.notes : session.notes,
-      });
+      await db.commitAttendanceAndSessionAsync(
+        {
+          ...session,
+          status: 'completed',
+          sessionUnits: isHourly ? undefined : result.sessionUnits,
+          hours: isHourly ? result.hours : undefined,
+          pricePerStudent: result.pricePerStudent,
+          notes: result.notes !== undefined ? result.notes : session.notes,
+        },
+        [record]
+      );
 
       const qtyText = formatSessionQuantityDisplay({
         sessionUnits: result.sessionUnits,

@@ -77,10 +77,9 @@ public class AutoSyncSchedulerPlugin extends Plugin {
                 break;
         }
 
-        // Constraints: Requires connected network and healthy battery
+        // Network-constrained periodic work (no battery-not-low lock so critical educational logs still sync)
         Constraints constraints = new Constraints.Builder()
             .setRequiredNetworkType(NetworkType.CONNECTED)
-            .setRequiresBatteryNotLow(true)
             .build();
 
         Data inputData = new Data.Builder()
@@ -96,7 +95,7 @@ public class AutoSyncSchedulerPlugin extends Plugin {
             )
             .setConstraints(constraints)
             .setInputData(inputData)
-            .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 15, TimeUnit.MINUTES)
+            .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 2, TimeUnit.MINUTES)
             .build();
 
         workManager.enqueueUniquePeriodicWork(
@@ -120,6 +119,7 @@ public class AutoSyncSchedulerPlugin extends Plugin {
     public void triggerImmediateSync(PluginCall call) {
         String userId = call.getString("userId", "default_user");
         String serverUrl = call.getString("serverUrl", "");
+        String mode = call.getString("frequency", "immediate_outbox");
 
         Context context = getContext();
         WorkManager workManager = WorkManager.getInstance(context);
@@ -130,18 +130,20 @@ public class AutoSyncSchedulerPlugin extends Plugin {
 
         Data inputData = new Data.Builder()
             .putString("userId", userId)
-            .putString("frequency", "manual")
+            .putString("frequency", mode)
             .putString("serverUrl", serverUrl)
             .build();
 
         OneTimeWorkRequest oneTimeSync = new OneTimeWorkRequest.Builder(SyncWorker.class)
             .setConstraints(constraints)
             .setInputData(inputData)
+            .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS)
             .build();
 
+        // KEEP avoids cancelling an actively running outbox flush; appends/runs once when connected
         workManager.enqueueUniqueWork(
             "TeacherManager_ImmediateSync_" + userId,
-            ExistingWorkPolicy.REPLACE,
+            ExistingWorkPolicy.KEEP,
             oneTimeSync
         );
 

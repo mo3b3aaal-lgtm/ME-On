@@ -1,18 +1,9 @@
 rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
-    match /users/{userId} {
-      allow read, write: if true;
-    }
-
-    match /user_sync_stores/{userId} {
-      allow read, write: if true;
-    }
-
-    match /sync_audit_logs/{logId} {
-      allow read, write: if true;
-    }
-
+    // All reads and writes go through the authenticated Cloud Run Express backend
+    // using the server-side @google-cloud/firestore SDK (service account credentials).
+    // Direct client SDK access to any document or subcollection is denied.
     match /{document=**} {
       allow read, write: if false;
     }

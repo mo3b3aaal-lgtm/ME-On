@@ -98,7 +98,45 @@ import {
   idbLoadUserPackage,
   idbDeleteUserPackage,
   PersistentSyncQueueState,
+  setDurableKvBridge,
 } from './durableStorageHelper';
+import {
+  SyncEntityType,
+  SyncOutboxOp,
+  SyncOutboxSummary,
+  SyncDeltaRecord,
+} from '../types';
+import {
+  commitSqliteBatch,
+  loadSqliteFullSnapshot,
+  getSqliteIntegrityStats,
+  closeAndReopenWebSqliteForTests,
+  SqliteCommand,
+  SqliteFullSnapshot,
+} from './sqliteDb';
+import {
+  bootSqliteAndHydrate,
+  isSqliteBooted,
+  getKvFromSqliteCache,
+  setKvInSqliteCache,
+  deleteKvInSqliteCache,
+  trackSqliteCommit,
+  flushPendingSqliteWrites,
+  getUserServerSeq,
+  setUserServerSeq,
+  getMemoryOutboxOps,
+  upsertMemoryOutboxOps,
+  updateMemoryOutboxStatus,
+  clearMemoryOutboxForUser,
+  getOutboxSummaryForUser,
+  buildOutboxOp,
+  syncNativeCredentialsHelper,
+  clearNativeCredentialsHelper,
+  buildDeltaReconcileCommands,
+  resetSqliteBridgeForTests,
+  ENTITY_STORAGE_KEY_MAP,
+  SNAPSHOT_KEY_MAP,
+} from './sqliteSyncBridge';
 
 export {
   getServerApiBaseUrl,
@@ -117,8 +155,13 @@ export {
   getSyncQueueState,
   hasPendingCloudSync,
   idbLoadUserPackage,
+  flushPendingSqliteWrites,
+  getSqliteIntegrityStats,
+  isSqliteBooted,
+  getOutboxSummaryForUser,
+  getMemoryOutboxOps,
 };
-export type { PersistentSyncQueueState };
+export type { PersistentSyncQueueState, SyncOutboxOp, SyncOutboxSummary };
 
 /**
  * Universal Formatter for Session Quantity / Duration
@@ -815,11 +858,282 @@ if (typeof window !== 'undefined') {
   });
 }
 
+let sqliteScopeDepth = 0;
+let stagedSqliteCommands: SqliteCommand[] = [];
+let stagedOutboxOps: SyncOutboxOp[] = [];
+const stagedDeleteOpKeys = new Set<string>();
+
+function readKv(key: string): string | null {
+  if (isSqliteBooted()) {
+    return getKvFromSqliteCache(key);
+  }
+  if (typeof localStorage !== 'undefined') {
+    try {
+      return localStorage.getItem(key);
+    } catch {}
+  }
+  return null;
+}
+
+function writeKv(key: string, value: string, userId = ''): void {
+  const insideScope = isSqliteBooted() && sqliteScopeDepth > 0;
+  if (insideScope) {
+    // Stage KV mutation into the enclosing atomic SQLite transaction
+    stagedSqliteCommands.push({ kind: 'setKv', key, userId, value });
+  }
+  setKvInSqliteCache(key, value, userId, !insideScope);
+}
+
+function removeKv(key: string): void {
+  const insideScope = isSqliteBooted() && sqliteScopeDepth > 0;
+  if (insideScope) {
+    stagedSqliteCommands.push({ kind: 'deleteKv', key });
+  }
+  deleteKvInSqliteCache(key, !insideScope);
+}
+
+export function runInSqliteScope<T>(fn: () => T): T {
+  sqliteScopeDepth++;
+  try {
+    return fn();
+  } finally {
+    sqliteScopeDepth--;
+    if (sqliteScopeDepth === 0 && (stagedSqliteCommands.length > 0 || stagedOutboxOps.length > 0)) {
+      const cmds = stagedSqliteCommands.slice();
+      for (const op of stagedOutboxOps) {
+        cmds.push({ kind: 'enqueueOutbox', op });
+      }
+      stagedSqliteCommands = [];
+      stagedOutboxOps = [];
+      stagedDeleteOpKeys.clear();
+      if (isSqliteBooted() && cmds.length > 0) {
+        trackSqliteCommit(commitSqliteBatch(cmds));
+      }
+    } else if (sqliteScopeDepth === 0) {
+      stagedDeleteOpKeys.clear();
+    }
+  }
+}
+
+export async function runInSqliteScopeAsync<T>(fn: () => T): Promise<T> {
+  const result = runInSqliteScope(fn);
+  await flushPendingSqliteWrites();
+  return result;
+}
+
+function hydrateFromSqliteSnapshot(snapshot: SqliteFullSnapshot): void {
+  rawListStore.clear();
+  for (const [storageKey, snapshotProp] of Object.entries(SNAPSHOT_KEY_MAP)) {
+    const arr = snapshot[snapshotProp];
+    rawListStore.set(storageKey, Array.isArray(arr) ? arr.slice() : []);
+    keyRevisions.set(storageKey, (keyRevisions.get(storageKey) ?? 0) + 1);
+  }
+  activeUserIdMemo = null;
+  studentsSnapshotByUser.clear();
+  groupsSnapshotByUser.clear();
+  enrollmentsSnapshotByUser.clear();
+  sessionsSnapshotByUser.clear();
+  attendanceSnapshotByUser.clear();
+  paymentsSnapshotByUser.clear();
+  creditLogsSnapshotByUser.clear();
+  lastSyncedAccountSnapshot.clear();
+  clearDerivedFinancialCaches();
+  dbDomainRevision++;
+  syncDirtyCounter++;
+}
+
+export async function initLocalDatabase(): Promise<{
+  engine: string;
+  migrated: boolean;
+  stats: Record<string, number>;
+}> {
+  setDurableKvBridge({
+    get: getKvFromSqliteCache,
+    set: (key: string, value: string, userId?: string) => writeKv(key, value, userId || ''),
+  });
+  const res = await bootSqliteAndHydrate(hydrateFromSqliteSnapshot);
+  // Trigger initial sync check AFTER SQLite hydration completes
+  setTimeout(() => {
+    runAutoSyncSchedulerTick(true).catch(() => {});
+  }, 250);
+  return res;
+}
+
+export async function closeAndReopenLocalDbForTests(): Promise<void> {
+  resetInMemoryStorageCachesForTests();
+  await resetSqliteBridgeForTests(false);
+  await closeAndReopenWebSqliteForTests();
+  await initLocalDatabase();
+}
+
+export async function resetAllStorageForTests(): Promise<void> {
+  resetInMemoryStorageCachesForTests();
+  await resetSqliteBridgeForTests(true);
+}
+
+function stageSqliteDiffForSaveList<T>(key: string, prevList: readonly T[], nextList: T[]): void {
+  if (!isSqliteBooted()) return;
+
+  const commands: SqliteCommand[] = [];
+  const outboxOps: SyncOutboxOp[] = [];
+  const activeUserId = getActiveUserId();
+  const isUserMutation = suppressMutationDirtyDepth === 0;
+
+  if (key === STORAGE_KEYS.ACCOUNTS) {
+    commands.push({
+      kind: 'replaceAccounts',
+      accounts: (nextList as any[]).map((a) => sanitizeStoredAccount(a)),
+    });
+  } else if (key === STORAGE_KEYS.TOMBSTONES) {
+    const prevMap = new Map<string, DeletionTombstone>();
+    for (const t of prevList as readonly DeletionTombstone[]) {
+      if (!t || !t.id || !t.entityType) continue;
+      const uid = t.userId || activeUserId;
+      prevMap.set(`${uid}:${t.entityType}:${t.id}`, t);
+    }
+    const nextMap = new Map<string, DeletionTombstone>();
+    for (const t of nextList as readonly DeletionTombstone[]) {
+      if (!t || !t.id || !t.entityType) continue;
+      const uid = t.userId || activeUserId;
+      const comp = `${uid}:${t.entityType}:${t.id}`;
+      nextMap.set(comp, t);
+      const prev = prevMap.get(comp);
+      if (!prev || prev !== t) {
+        commands.push({
+          kind: 'upsertTombstone',
+          userId: uid,
+          entityType: t.entityType,
+          id: t.id,
+          deletedAt: t.deletedAt,
+        });
+        if (isUserMutation && t.entityType !== 'any') {
+          const delKey = `${uid}:${t.entityType}:${t.id}`;
+          if (!stagedDeleteOpKeys.has(delKey)) {
+            stagedDeleteOpKeys.add(delKey);
+            outboxOps.push(
+              buildOutboxOp({
+                userId: uid,
+                entityType: t.entityType as SyncEntityType,
+                entityId: t.id,
+                opType: 'delete',
+                payload: { id: t.id, entityType: t.entityType, deletedAt: t.deletedAt },
+                clientTs: t.deletedAt,
+              })
+            );
+          }
+        }
+      }
+    }
+    for (const [comp, oldT] of prevMap.entries()) {
+      if (!nextMap.has(comp)) {
+        const uid = oldT.userId || activeUserId;
+        commands.push({
+          kind: 'deleteTombstone',
+          userId: uid,
+          entityType: oldT.entityType,
+          id: oldT.id,
+        });
+      }
+    }
+  } else {
+    const entityType = ENTITY_STORAGE_KEY_MAP[key];
+    if (entityType) {
+      const prevMap = new Map<string, any>();
+      for (const item of prevList as any[]) {
+        if (item && item.id) prevMap.set(String(item.id), item);
+      }
+      const nextMap = new Map<string, any>();
+      for (const item of nextList as any[]) {
+        if (!item || !item.id) continue;
+        const id = String(item.id);
+        nextMap.set(id, item);
+        const prev = prevMap.get(id);
+        if (!prev || prev !== item) {
+          const uid = item.userId || activeUserId;
+          commands.push({
+            kind: 'upsertEntity',
+            entityType,
+            userId: uid,
+            data: { ...item, userId: uid },
+          });
+          if (isUserMutation) {
+            outboxOps.push(
+              buildOutboxOp({
+                userId: uid,
+                entityType,
+                entityId: id,
+                opType: 'upsert',
+                payload: { ...item, userId: uid },
+                clientTs: item.updatedAt || item.recordedAt || item.createdAt,
+              })
+            );
+          }
+        }
+      }
+      for (const [id, oldItem] of prevMap.entries()) {
+        if (!nextMap.has(id)) {
+          const uid = oldItem.userId || activeUserId;
+          commands.push({
+            kind: 'deleteEntity',
+            entityType,
+            userId: uid,
+            id,
+          });
+          const delKey = `${uid}:${entityType}:${id}`;
+          if (isUserMutation && !stagedDeleteOpKeys.has(delKey)) {
+            stagedDeleteOpKeys.add(delKey);
+            outboxOps.push(
+              buildOutboxOp({
+                userId: uid,
+                entityType,
+                entityId: id,
+                opType: 'delete',
+                payload: { id, entityType, deletedAt: new Date().toISOString() },
+              })
+            );
+          }
+        }
+      }
+    }
+  }
+
+  if (outboxOps.length > 0) {
+    const byUid = new Map<string, SyncOutboxOp[]>();
+    for (const op of outboxOps) {
+      const arr = byUid.get(op.userId) || [];
+      arr.push(op);
+      byUid.set(op.userId, arr);
+    }
+    byUid.forEach((ops, uid) => upsertMemoryOutboxOps(uid, ops));
+  }
+
+  if (sqliteScopeDepth > 0) {
+    stagedSqliteCommands.push(...commands);
+    stagedOutboxOps.push(...outboxOps);
+  } else {
+    for (const op of outboxOps) {
+      commands.push({ kind: 'enqueueOutbox', op });
+    }
+    stagedDeleteOpKeys.clear();
+    if (commands.length > 0) {
+      trackSqliteCommit(commitSqliteBatch(commands));
+    }
+  }
+}
+
 function getListReadOnly<T>(key: string, fallback: T[] = []): readonly T[] {
   if (rawListStore.has(key)) {
     return rawListStore.get(key) as T[];
   }
+  if (isSqliteBooted()) {
+    rawListStore.set(key, fallback);
+    return fallback;
+  }
   try {
+    if (typeof localStorage === 'undefined') {
+      rawListStore.set(key, fallback);
+      return fallback;
+    }
     const raw = localStorage.getItem(key);
     if (!raw) {
       rawListStore.set(key, fallback);
@@ -842,10 +1156,21 @@ function getList<T>(key: string, fallback: T[] = []): T[] {
 }
 
 function saveList<T>(key: string, data: T[]): void {
+  const prevList = (rawListStore.get(key) as T[]) || [];
+  const snapshot = data.slice();
+
+  // When SQLite is booted, SQLite WAL (native Android or IndexedDB-persisted sql.js)
+  // is the authoritative persistent store for all entity collections & accounts, avoiding WebView 5MB localStorage limits.
+  if (isSqliteBooted()) {
+    stageSqliteDiffForSaveList(key, prevList, snapshot);
+    rawListStore.set(key, snapshot);
+    bumpKeyRevision(key);
+    return;
+  }
+
   if (typeof localStorage === 'undefined') {
     throw new StoragePersistenceError('STORAGE_UNAVAILABLE', key, 'localStorage is unavailable in this environment');
   }
-  const snapshot = data.slice();
   const serialized = JSON.stringify(snapshot);
 
   const attemptWrite = () => {
@@ -905,6 +1230,10 @@ export function resetInMemoryStorageCachesForTests(): void {
   inFlightSyncMap.clear();
   executedBulkBatches.clear();
   pendingAccountSyncUsers.clear();
+  stagedSqliteCommands = [];
+  stagedOutboxOps = [];
+  stagedDeleteOpKeys.clear();
+  sqliteScopeDepth = 0;
   if (pendingAccountSyncTimer !== null) {
     clearTimeout(pendingAccountSyncTimer);
     pendingAccountSyncTimer = null;
@@ -925,7 +1254,7 @@ export function getActiveUserId(): string {
     return activeUserIdMemo;
   }
   try {
-    const raw = localStorage.getItem(STORAGE_KEYS.CURRENT_SESSION);
+    const raw = readKv(STORAGE_KEYS.CURRENT_SESSION);
     let resolved = 'acc_master_teacher';
     if (raw) {
       const user = JSON.parse(raw);
@@ -1011,7 +1340,7 @@ export function saveDeletionTombstones(tombstones: DeletionTombstone[], userId?:
 export function getResetAllBefore(userId?: string): string | undefined {
   const targetUserId = userId || getActiveUserId();
   try {
-    const val = localStorage.getItem(`${STORAGE_KEYS.RESET_ALL_BEFORE}_${targetUserId}`);
+    const val = readKv(`${STORAGE_KEYS.RESET_ALL_BEFORE}_${targetUserId}`);
     if (val) return val;
   } catch {}
   return undefined;
@@ -1021,14 +1350,14 @@ export function setResetAllBefore(timestampIso: string, userId?: string): void {
   const targetUserId = userId || getActiveUserId();
   syncDirtyCounter++;
   try {
-    localStorage.setItem(`${STORAGE_KEYS.RESET_ALL_BEFORE}_${targetUserId}`, timestampIso);
+    writeKv(`${STORAGE_KEYS.RESET_ALL_BEFORE}_${targetUserId}`, timestampIso, targetUserId);
   } catch {}
 }
 
 export function getPendingReset(userId?: string): PendingResetRecord | null {
   const targetUserId = userId || getActiveUserId();
   try {
-    const raw = localStorage.getItem(`${STORAGE_KEYS.PENDING_RESET_PREFIX}${targetUserId}`);
+    const raw = readKv(`${STORAGE_KEYS.PENDING_RESET_PREFIX}${targetUserId}`);
     if (raw) {
       const parsed = JSON.parse(raw);
       if (parsed && parsed.resetAllBefore) return parsed;
@@ -1050,7 +1379,7 @@ export function getPendingReset(userId?: string): PendingResetRecord | null {
 export function getAllPendingResets(): PendingResetRecord[] {
   const map = new Map<string, PendingResetRecord>();
   try {
-    const rawList = localStorage.getItem(STORAGE_KEYS.PENDING_RESETS_LIST);
+    const rawList = readKv(STORAGE_KEYS.PENDING_RESETS_LIST);
     if (rawList) {
       const list: PendingResetRecord[] = JSON.parse(rawList);
       for (const item of list) {
@@ -1075,15 +1404,16 @@ export function getAllPendingResets(): PendingResetRecord[] {
 
 export function setPendingReset(record: PendingResetRecord): void {
   try {
-    localStorage.setItem(
+    writeKv(
       `${STORAGE_KEYS.PENDING_RESET_PREFIX}${record.userId}`,
-      JSON.stringify(record)
+      JSON.stringify(record),
+      record.userId
     );
   } catch {}
 
   try {
     const all = getAllPendingResets().filter((r) => r.userId !== record.userId);
-    localStorage.setItem(STORAGE_KEYS.PENDING_RESETS_LIST, JSON.stringify([record, ...all]));
+    writeKv(STORAGE_KEYS.PENDING_RESETS_LIST, JSON.stringify([record, ...all]));
   } catch {}
 
   // Also sync into accounts
@@ -1105,12 +1435,12 @@ export function setPendingReset(record: PendingResetRecord): void {
 
 export function clearPendingReset(userId: string): void {
   try {
-    localStorage.removeItem(`${STORAGE_KEYS.PENDING_RESET_PREFIX}${userId}`);
+    removeKv(`${STORAGE_KEYS.PENDING_RESET_PREFIX}${userId}`);
   } catch {}
 
   try {
     const all = getAllPendingResets().filter((r) => r.userId !== userId);
-    localStorage.setItem(STORAGE_KEYS.PENDING_RESETS_LIST, JSON.stringify(all));
+    writeKv(STORAGE_KEYS.PENDING_RESETS_LIST, JSON.stringify(all));
   } catch {}
 
   try {
@@ -1137,30 +1467,15 @@ export async function syncResetToCloud(
   error?: string;
 }> {
   const resetUrl = getFullApiUrl('/api/sync/reset');
-  let token = explicitToken;
-  if (!token) {
-    try {
-      token = localStorage.getItem(`tm_v2_auth_token_${userId}`) || undefined;
-    } catch {}
-  }
-  if (!token) {
-    try {
-      const session = db.getCurrentSession();
-      if (session?.id === userId && session.authToken) {
-        token = session.authToken;
-      }
-    } catch {}
-  }
+  let token = explicitToken || getAuthTokenForUser(userId) || undefined;
 
-  console.log(`[Storage -> Cloud Reset] Sending awaited reset request for ${userId} to ${resetUrl} with resetAllBefore ${resetAllBefore}`);
-
-  try {
-    const res = await universalApiFetch(resetUrl, {
+  const dispatchReset = (authTok?: string) =>
+    universalApiFetch(resetUrl, {
       method: 'POST',
-      headers: token
+      headers: authTok
         ? {
-            Authorization: `Bearer ${token}`,
-            'x-auth-token': token,
+            Authorization: `Bearer ${authTok}`,
+            'x-auth-token': authTok,
           }
         : undefined,
       body: {
@@ -1169,10 +1484,22 @@ export async function syncResetToCloud(
       timeoutMs: 15000,
     });
 
+  try {
+    let res = await dispatchReset(token);
+    if (res.status === 401) {
+      const refreshed = await trySilentTokenRefresh(userId);
+      if (refreshed.refreshed && refreshed.token) {
+        token = refreshed.token;
+        res = await dispatchReset(token);
+      }
+    }
+
     if (res.ok && res.data && res.data.success && res.data.acknowledged) {
-      console.log(`[Storage -> Cloud Reset] Server confirmed and acknowledged reset for ${userId}:`, res.data);
       clearPendingReset(userId);
       setResetAllBefore(res.data.resetAllBefore || resetAllBefore, userId);
+      if (isSqliteBooted() && typeof res.data.serverSeq === 'number') {
+        setUserServerSeq(userId, res.data.serverSeq);
+      }
       return {
         success: true,
         acknowledged: true,
@@ -1369,16 +1696,11 @@ export function cleanupDuplicateSessions(): {
   preservedCount: number;
   backedUp: boolean;
 } {
-  if (typeof localStorage === 'undefined') {
+  if (!isSqliteBooted() && typeof localStorage === 'undefined') {
     return { cleanedCount: 0, preservedCount: 0, backedUp: false };
   }
   try {
-    const rawSessionsJson = localStorage.getItem(STORAGE_KEYS.SESSIONS);
-    if (!rawSessionsJson) {
-      return { cleanedCount: 0, preservedCount: 0, backedUp: false };
-    }
-
-    const sessions = JSON.parse(rawSessionsJson) as Session[];
+    const sessions = getList<Session>(STORAGE_KEYS.SESSIONS, []);
     if (!Array.isArray(sessions) || sessions.length <= 1) {
       return { cleanedCount: 0, preservedCount: sessions?.length || 0, backedUp: false };
     }
@@ -1457,13 +1779,14 @@ export function cleanupDuplicateSessions(): {
     });
 
     if (cleanedCount > 0) {
-      // Only write a SINGLE bounded pre-cleanup snapshot when duplicates actually exist (never unbounded tm_v2_sessions_backup_*)
       let backedUp = false;
-      try {
-        localStorage.setItem('tm_v2_sessions_pre_cleanup_backup', rawSessionsJson);
-        backedUp = true;
-      } catch (e) {
-        console.warn('[Session Cleanup] Non-fatal backup warning:', e);
+      if (!isSqliteBooted() && typeof localStorage !== 'undefined') {
+        try {
+          localStorage.setItem('tm_v2_sessions_pre_cleanup_backup', JSON.stringify(sessions));
+          backedUp = true;
+        } catch (e) {
+          console.warn('[Session Cleanup] Non-fatal backup warning:', e);
+        }
       }
 
       console.log(`[Session Cleanup] Removed ${cleanedCount} duplicate sessions. Preserved ${finalCleanSessions.length} canonical sessions.`);
@@ -1544,7 +1867,7 @@ let backgroundCloudSyncUserId: string | null = null;
 
 function scheduleBackgroundCloudSync(userId?: string, delayMs = 900): void {
   const uid = userId || getActiveUserId();
-  if (typeof localStorage === 'undefined') return;
+  if (typeof localStorage === 'undefined' && !isSqliteBooted()) return;
   const q = getSyncQueueState(uid);
   if (q.authExpired) return;
   const token = getAuthTokenForUser(uid);
@@ -1558,6 +1881,16 @@ function scheduleBackgroundCloudSync(userId?: string, delayMs = 900): void {
     const target = backgroundCloudSyncUserId || uid;
     performFullSync(target, false).catch(() => {});
   }, delayMs);
+
+  // Also ensure native Android WorkManager picks up pending outbox work even if user switches apps or swipes away
+  if (Capacitor.isNativePlatform()) {
+    try {
+      AutoSyncScheduler.triggerImmediateSync({
+        userId: uid,
+        serverUrl: getServerApiBaseUrl(),
+      }).catch(() => {});
+    } catch {}
+  }
 }
 
 let suppressMutationDirtyDepth = 0;
@@ -1568,6 +1901,7 @@ function recordMutationAndScheduleSync(userId?: string, reason?: string): void {
   markLocalMutationDirty(uid, reason);
   scheduleAutoSyncUserAccount(uid);
   scheduleBackgroundCloudSync(uid);
+  notifySyncListeners();
 }
 
 function scheduleAutoSyncUserAccount(userId?: string): void {
@@ -1603,7 +1937,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
 
 /**
  * دالة مزامنة بيانات المستخدم مع حسابه تلقائياً
- * تحافظ على حزمة النسخ الاحتياطي وتقوم بعكسها غير متزامن في IndexedDB دون تضخيم tm_v2_accounts
+ * تحافظ على حزمة النسخ الاحتياطي وتقوم بعكسها غير متزامن دون تضخيم localStorage أو tm_v2_accounts
  */
 export function autoSyncUserAccount(userId?: string): UserAccountDataPackage {
   const targetUserId = userId || getActiveUserId();
@@ -1616,7 +1950,7 @@ export function autoSyncUserAccount(userId?: string): UserAccountDataPackage {
   const cachedSync = lastSyncedAccountSnapshot.get(targetUserId);
   if (cachedSync && cachedSync.rev === syncDirtyCounter) {
     try {
-      if (localStorage.getItem(`tm_v2_last_sync_${targetUserId}`) === cachedSync.pkg.lastSyncTime) {
+      if (readKv(`tm_v2_last_sync_${targetUserId}`) === cachedSync.pkg.lastSyncTime) {
         return cachedSync.pkg;
       }
     } catch {}
@@ -1650,7 +1984,7 @@ export function autoSyncUserAccount(userId?: string): UserAccountDataPackage {
 
   let userProfile: TeacherProfile = DEFAULT_TEACHER_PROFILE;
   try {
-    const rawProfile = localStorage.getItem(`${STORAGE_KEYS.TEACHER_PROFILE}_${targetUserId}`);
+    const rawProfile = readKv(`${STORAGE_KEYS.TEACHER_PROFILE}_${targetUserId}`);
     if (rawProfile) userProfile = JSON.parse(rawProfile);
   } catch {}
 
@@ -1685,32 +2019,30 @@ export function autoSyncUserAccount(userId?: string): UserAccountDataPackage {
     },
   };
 
-  // 1. Always mirror asynchronously to IndexedDB (higher quota resilience on Android WebView)
-  idbMirrorUserPackage(targetUserId, dataPackage).catch(() => {});
-
-  // 2. Write dedicated localStorage backup key with quota reclamation fallback (non-fatal)
-  if (typeof localStorage !== 'undefined') {
-    const backupKey = `tm_v2_user_backup_${targetUserId}`;
-    const serializedPkg = JSON.stringify(dataPackage);
-    try {
-      localStorage.setItem(backupKey, serializedPkg);
-      localStorage.setItem(`tm_v2_last_sync_${targetUserId}`, nowIso);
-    } catch (err) {
-      if (isQuotaExceededError(err)) {
-        reclaimLocalStorageQuota(backupKey, false);
-        try {
-          localStorage.setItem(backupKey, serializedPkg);
-          localStorage.setItem(`tm_v2_last_sync_${targetUserId}`, nowIso);
-        } catch (retryErr) {
-          console.warn('Storage backup skipped under tight quota (primary collections & IDB mirror intact):', retryErr);
+  // When SQLite is not booted (legacy/pre-boot path), maintain IndexedDB & bounded localStorage backup
+  if (!isSqliteBooted()) {
+    idbMirrorUserPackage(targetUserId, dataPackage).catch(() => {});
+    if (typeof localStorage !== 'undefined') {
+      const backupKey = `tm_v2_user_backup_${targetUserId}`;
+      const serializedPkg = JSON.stringify(dataPackage);
+      try {
+        localStorage.setItem(backupKey, serializedPkg);
+        localStorage.setItem(`tm_v2_last_sync_${targetUserId}`, nowIso);
+      } catch (err) {
+        if (isQuotaExceededError(err)) {
+          reclaimLocalStorageQuota(backupKey, false);
+          try {
+            localStorage.setItem(backupKey, serializedPkg);
+            localStorage.setItem(`tm_v2_last_sync_${targetUserId}`, nowIso);
+          } catch {}
         }
-      } else {
-        console.warn('Storage sync warning:', err);
       }
     }
+  } else {
+    writeKv(`tm_v2_last_sync_${targetUserId}`, nowIso, targetUserId);
   }
 
-  // 3. Keep UserAccount metadata & CURRENT_SESSION strictly lightweight (NEVER embed multi-MB syncedData!)
+  // Keep UserAccount metadata & CURRENT_SESSION strictly lightweight (NEVER embed multi-MB syncedData!)
   try {
     const accounts = getList<UserAccount>(STORAGE_KEYS.ACCOUNTS, []);
     const idx = accounts.findIndex((a) => a.id === targetUserId);
@@ -1723,7 +2055,7 @@ export function autoSyncUserAccount(userId?: string): UserAccountDataPackage {
       saveList(STORAGE_KEYS.ACCOUNTS, accounts);
 
       if (getActiveUserId() === targetUserId) {
-        localStorage.setItem(STORAGE_KEYS.CURRENT_SESSION, JSON.stringify(accounts[idx]));
+        writeKv(STORAGE_KEYS.CURRENT_SESSION, JSON.stringify(accounts[idx]), targetUserId);
       }
     }
   } catch (err) {
@@ -1825,7 +2157,7 @@ function sanitizeStoredAccount(user: UserAccount): UserAccount {
 
 export function getAuthTokenForUser(userId: string): string {
   try {
-    const rawTok = localStorage.getItem(`tm_v2_auth_token_${userId}`);
+    const rawTok = readKv(`tm_v2_auth_token_${userId}`);
     if (rawTok && rawTok.trim()) return rawTok.trim();
   } catch {}
   try {
@@ -1844,7 +2176,7 @@ export function getAuthTokenForUser(userId: string): string {
 
 export function getRefreshTokenForUser(userId: string): string {
   try {
-    const rawRt = localStorage.getItem(`tm_v2_refresh_token_${userId}`);
+    const rawRt = readKv(`tm_v2_refresh_token_${userId}`);
     if (rawRt && rawRt.trim()) return rawRt.trim();
   } catch {}
   try {
@@ -1864,7 +2196,7 @@ export function getRefreshTokenForUser(userId: string): string {
 export function setRefreshTokenForUser(userId: string, refreshToken?: string): void {
   if (!userId || !refreshToken || !refreshToken.trim()) return;
   try {
-    localStorage.setItem(`tm_v2_refresh_token_${userId}`, refreshToken.trim());
+    writeKv(`tm_v2_refresh_token_${userId}`, refreshToken.trim(), userId);
   } catch {}
 }
 
@@ -1902,42 +2234,66 @@ export function calculateNextSyncTime(frequency: AutoSyncFrequency, fromDate = n
 export function getAutoSyncConfig(userId?: string): AutoSyncConfig {
   const targetUserId = userId || getActiveUserId();
   const q = getSyncQueueState(targetUserId);
-  const pending = q.localMutationSeq > q.lastSyncedMutationSeq;
+  const sqliteSummary = isSqliteBooted() ? getOutboxSummaryForUser(targetUserId, q) : null;
+  const pendingCount = sqliteSummary ? sqliteSummary.pendingCount : (q.localMutationSeq > q.lastSyncedMutationSeq ? 1 : 0);
+  const failedCount = sqliteSummary ? sqliteSummary.failedCount : 0;
+  const pending = pendingCount + failedCount > 0 || q.localMutationSeq > q.lastSyncedMutationSeq;
+  const lastServerSeq = sqliteSummary ? sqliteSummary.lastServerSeq : 0;
+
   try {
-    const raw = localStorage.getItem(`${STORAGE_KEYS.AUTO_SYNC_CONFIG}_${targetUserId}`);
+    const raw = readKv(`${STORAGE_KEYS.AUTO_SYNC_CONFIG}_${targetUserId}`);
     if (raw) {
       const parsed = JSON.parse(raw);
       if (parsed && parsed.frequency) {
-        const effectiveStatus: AutoSyncStatus =
-          q.authExpired && parsed.status !== 'syncing'
-            ? 'auth_expired'
-            : parsed.status || 'idle';
+        let effectiveStatus: AutoSyncStatus = parsed.status || 'idle';
+        if (q.authExpired && effectiveStatus !== 'syncing') {
+          effectiveStatus = 'auth_expired';
+        } else if (pending && (effectiveStatus === 'idle' || effectiveStatus === 'success')) {
+          effectiveStatus = 'saved_locally';
+        }
         return {
           frequency: parsed.frequency,
           lastSyncTime: parsed.lastSyncTime || db.getLastSyncTime(targetUserId),
           nextSyncTime: parsed.nextSyncTime || (parsed.frequency !== 'off' ? calculateNextSyncTime(parsed.frequency) : null),
           status: effectiveStatus,
-          statusMessage: parsed.statusMessage || 'جاهز للمزامنة المجدولة',
+          statusMessage:
+            effectiveStatus === 'saved_locally'
+              ? 'محفوظ محلياً بأمان — بانتظار المزامنة السحابية'
+              : parsed.statusMessage || 'جاهز للمزامنة المجدولة',
           autoRetryOnReconnect: parsed.autoRetryOnReconnect ?? true,
           hasPendingChanges: pending,
           lastErrorCode: parsed.lastErrorCode,
+          pendingCount,
+          failedCount,
+          lastServerSeq,
         };
       }
     }
   } catch {}
 
+  const defaultStatus: AutoSyncStatus = q.authExpired
+    ? 'auth_expired'
+    : pending
+    ? 'saved_locally'
+    : 'idle';
+
   const defaultConfig: AutoSyncConfig = {
     frequency: 'daily',
     lastSyncTime: db.getLastSyncTime(targetUserId),
     nextSyncTime: calculateNextSyncTime('daily'),
-    status: q.authExpired ? 'auth_expired' : 'idle',
-    statusMessage: 'المزامنة اليومية مجدولة ونشطة',
+    status: defaultStatus,
+    statusMessage: pending
+      ? 'محفوظ محلياً بأمان — بانتظار المزامنة السحابية'
+      : 'المزامنة اليومية مجدولة ونشطة',
     autoRetryOnReconnect: true,
     hasPendingChanges: pending,
+    pendingCount,
+    failedCount,
+    lastServerSeq,
   };
 
   try {
-    localStorage.setItem(`${STORAGE_KEYS.AUTO_SYNC_CONFIG}_${targetUserId}`, JSON.stringify(defaultConfig));
+    writeKv(`${STORAGE_KEYS.AUTO_SYNC_CONFIG}_${targetUserId}`, JSON.stringify(defaultConfig), targetUserId);
   } catch {}
 
   return defaultConfig;
@@ -1959,7 +2315,7 @@ export function saveAutoSyncConfig(configPatch: Partial<AutoSyncConfig>, userId?
   };
 
   try {
-    localStorage.setItem(`${STORAGE_KEYS.AUTO_SYNC_CONFIG}_${targetUserId}`, JSON.stringify(updated));
+    writeKv(`${STORAGE_KEYS.AUTO_SYNC_CONFIG}_${targetUserId}`, JSON.stringify(updated), targetUserId);
   } catch (err) {
     console.error('Error saving auto sync config:', err);
   }
@@ -2056,7 +2412,7 @@ async function trySilentTokenRefresh(userId: string): Promise<{ refreshed: boole
           : refreshToken;
 
       try {
-        localStorage.setItem(`tm_v2_auth_token_${userId}`, freshToken);
+        writeKv(`tm_v2_auth_token_${userId}`, freshToken, userId);
         setRefreshTokenForUser(userId, nextRefreshToken);
       } catch {}
 
@@ -2083,8 +2439,14 @@ async function trySilentTokenRefresh(userId: string): Promise<{ refreshed: boole
             refreshToken: nextRefreshToken,
           });
           const { syncedData: _drop, ...lightSession } = cleanSession;
-          localStorage.setItem(STORAGE_KEYS.CURRENT_SESSION, JSON.stringify(lightSession));
+          writeKv(STORAGE_KEYS.CURRENT_SESSION, JSON.stringify(lightSession), userId);
         }
+        await syncNativeCredentialsHelper({
+          userId,
+          authToken: freshToken,
+          refreshToken: nextRefreshToken,
+          authExpired: false,
+        });
       } catch {}
 
       return { refreshed: true, token: freshToken };
@@ -2096,8 +2458,31 @@ async function trySilentTokenRefresh(userId: string): Promise<{ refreshed: boole
   }
 }
 
+async function applyIncrementalDeltasLocally(userId: string, deltaRecords: SyncDeltaRecord[]): Promise<void> {
+  if (!Array.isArray(deltaRecords) || deltaRecords.length === 0 || !isSqliteBooted()) {
+    return;
+  }
+  const { commands, affectedEntityTypes } = buildDeltaReconcileCommands(userId, deltaRecords);
+  if (commands.length === 0) return;
+
+  await commitSqliteBatch(commands);
+  const freshSnap = await loadSqliteFullSnapshot();
+  suppressMutationDirtyDepth++;
+  try {
+    hydrateFromSqliteSnapshot(freshSnap);
+  } finally {
+    suppressMutationDirtyDepth = Math.max(0, suppressMutationDirtyDepth - 1);
+  }
+
+  if (affectedEntityTypes.size > 0) {
+    try {
+      notificationDomainHooks?.onScheduleChanged?.(userId);
+    } catch {}
+  }
+}
+
 /**
- * تنفيذ المزامنة الكاملة (السحابية والمحلية) مع Mutex لمنع التكرار وتتبع تسلسل التعديلات المحلي
+ * تنفيذ المزامنة الكاملة (التعديلات التدريجية من SQLite Outbox + سحب الفروقات + التوافق الرجعي)
  */
 export async function performFullSync(
   userId?: string,
@@ -2120,6 +2505,8 @@ export async function performFullSync(
   }
 
   const runSync = async () => {
+    await flushPendingSqliteWrites();
+
     const config = getAutoSyncConfig(targetUserId);
     const startQueue = getSyncQueueState(targetUserId);
     const startSeq = startQueue.localMutationSeq;
@@ -2141,14 +2528,9 @@ export async function performFullSync(
       targetUserId
     );
 
-    // 1. Gather all local entities (mirrors to IDB as well)
     const localPackage = autoSyncUserAccount(targetUserId);
-
-    // 2. Check native network & reachability
     const netStatus = await checkOverallConnectivity(true);
-    const syncApiUrl = getFullApiUrl('/api/sync/merge');
 
-    // If the device is completely disconnected from network
     if (!netStatus.deviceConnected) {
       const latestQ = getSyncQueueState(targetUserId);
       saveSyncQueueState({
@@ -2156,14 +2538,17 @@ export async function performFullSync(
         inFlightStartedAt: null,
         lastError: 'Device offline',
       });
-      // Preserve config.nextSyncTime so offline deferral does NOT push next retry out by 24h!
+      const outboxSummary = isSqliteBooted() ? getOutboxSummaryForUser(targetUserId, latestQ) : null;
+      const stillPending = (outboxSummary?.totalUnsyncedCount || 0) > 0 || latestQ.localMutationSeq > latestQ.lastSyncedMutationSeq;
       saveAutoSyncConfig(
         {
           status: 'offline_deferred',
           statusMessage: 'محفوظ محلياً بأمان - لا يوجد اتصال إنترنت في الجهاز (ستتم المزامنة السحابية فور عودة الاتصال)',
           lastSyncTime: localPackage.lastSyncTime,
           autoRetryOnReconnect: true,
-          hasPendingChanges: latestQ.localMutationSeq > latestQ.lastSyncedMutationSeq,
+          hasPendingChanges: stillPending,
+          pendingCount: outboxSummary?.pendingCount ?? (stillPending ? 1 : 0),
+          failedCount: outboxSummary?.failedCount ?? 0,
         },
         targetUserId
       );
@@ -2175,7 +2560,6 @@ export async function performFullSync(
       };
     }
 
-    // 3. Dispatch cloud sync directly to Cloud Run Express backend (/api/sync/merge)
     try {
       let token = getAuthTokenForUser(targetUserId);
       if (!token) {
@@ -2185,48 +2569,27 @@ export async function performFullSync(
         }
       }
 
-      const dispatchMerge = (authTok: string) =>
-        universalApiFetch(syncApiUrl, {
-          method: 'POST',
-          headers: {
-            Authorization: `Bearer ${authTok}`,
-            'x-auth-token': authTok,
-          },
-          body: {
-            userId: targetUserId,
-            token: authTok,
-            dataPackage: localPackage,
-          },
-          timeoutMs: 30000,
-        });
-
-      let res = await dispatchMerge(token);
-
-      if (res.status === 401) {
-        const refreshAttempt = await trySilentTokenRefresh(targetUserId);
-        if (refreshAttempt.refreshed && refreshAttempt.token) {
-          token = refreshAttempt.token;
-          res = await dispatchMerge(token);
-        }
-      }
-
-      if (res.status === 401) {
+      const handle401Expired = async (errorText: string) => {
         const latestQ = getSyncQueueState(targetUserId);
         saveSyncQueueState({
           ...latestQ,
           authExpired: true,
           lastHttpStatus: 401,
-          lastError: res.data?.error || 'Unauthorized (401)',
+          lastError: errorText,
           inFlightStartedAt: null,
         });
-        logPersistenceDiag('sync_auth_expired', 'HTTP 401 during /api/sync/merge', targetUserId);
+        await syncNativeCredentialsHelper({ userId: targetUserId, authExpired: true }).catch(() => {});
+        const summary = isSqliteBooted() ? getOutboxSummaryForUser(targetUserId, latestQ) : null;
+        logPersistenceDiag('sync_auth_expired', 'HTTP 401 during cloud sync', targetUserId);
         saveAutoSyncConfig(
           {
             status: 'auth_expired',
             statusMessage: 'انتهت جلسة الدخول السحابية (401) — بياناتك محفوظة محلياً وبانتظار تجديد تسجيل الدخول للمزامنة',
             lastSyncTime: localPackage.lastSyncTime,
             autoRetryOnReconnect: false,
-            hasPendingChanges: latestQ.localMutationSeq > latestQ.lastSyncedMutationSeq,
+            hasPendingChanges: (summary?.totalUnsyncedCount || 0) > 0 || latestQ.localMutationSeq > latestQ.lastSyncedMutationSeq,
+            pendingCount: summary?.pendingCount ?? 0,
+            failedCount: summary?.failedCount ?? 0,
             lastErrorCode: 'HTTP_401',
           },
           targetUserId
@@ -2235,22 +2598,258 @@ export async function performFullSync(
           success: false,
           isAuthExpired: true,
           httpStatus: 401,
-          error: res.data?.error || 'Unauthorized (401)',
+          error: errorText,
           message: 'انتهت جلسة الدخول السحابية (401) — البيانات محفوظة محلياً. يرجى تسجيل الدخول لتجديد المزامنة.',
           dataPackage: localPackage,
         };
+      };
+
+      let usedLegacyMerge = false;
+      let latestServerSeq = isSqliteBooted() ? getUserServerSeq(targetUserId) : 0;
+      let lastResStatus = 200;
+
+      // Primary path when SQLite Outbox is active: incremental transactional batches via /api/sync/ops + /api/sync/delta
+      if (isSqliteBooted()) {
+        const opsUrl = getFullApiUrl('/api/sync/ops');
+        const allPendingOps = getMemoryOutboxOps(targetUserId).slice().sort((a, b) => a.localSeq - b.localSeq);
+        const BATCH_SIZE = 50;
+
+        for (let i = 0; i < allPendingOps.length; i += BATCH_SIZE) {
+          const batch = allPendingOps.slice(i, i + BATCH_SIZE);
+          const batchOpIds = batch.map((o) => o.opId);
+
+          updateMemoryOutboxStatus(targetUserId, batchOpIds, 'syncing');
+
+          const wireOps = batch.map((o) => {
+            let parsedPayload: any = {};
+            try {
+              parsedPayload = JSON.parse(o.payloadJson || '{}');
+            } catch {}
+            return {
+              opId: o.opId,
+              entityType: o.entityType,
+              entityId: o.entityId,
+              opType: o.opType,
+              payload: parsedPayload,
+              clientTs: o.clientTs,
+              localSeq: o.localSeq,
+            };
+          });
+
+          const dispatchOps = (authTok: string) =>
+            universalApiFetch(opsUrl, {
+              method: 'POST',
+              headers: {
+                Authorization: `Bearer ${authTok}`,
+                'x-auth-token': authTok,
+              },
+              body: {
+                sinceSeq: latestServerSeq,
+                ops: wireOps,
+              },
+              timeoutMs: 30000,
+            });
+
+          let res = await dispatchOps(token);
+          if (res.status === 401) {
+            const refreshAttempt = await trySilentTokenRefresh(targetUserId);
+            if (refreshAttempt.refreshed && refreshAttempt.token) {
+              token = refreshAttempt.token;
+              res = await dispatchOps(token);
+            }
+          }
+
+          if (res.status === 401) {
+            updateMemoryOutboxStatus(targetUserId, batchOpIds, 'pending', { httpStatus: 401, lastError: 'HTTP 401' });
+            await commitSqliteBatch([{ kind: 'updateOutboxStatus', opIds: batchOpIds, status: 'pending', httpStatus: 401, lastError: 'HTTP 401' }]);
+            return await handle401Expired(res.data?.error || 'Unauthorized (401)');
+          }
+
+          if (res.status === 404 || res.status === 405) {
+            // Legacy backend fallback
+            updateMemoryOutboxStatus(targetUserId, batchOpIds, 'pending');
+            usedLegacyMerge = true;
+            break;
+          }
+
+          if (!res.ok || !res.data || !res.data.success) {
+            const errMsg = res.data?.error || res.error || `HTTP ${res.status}`;
+            const nextRetry = new Date(Date.now() + Math.min(300_000, 10_000 * Math.pow(2, (batch[0]?.retryCount || 0)))).toISOString();
+            updateMemoryOutboxStatus(targetUserId, batchOpIds, 'failed', {
+              lastError: errMsg,
+              httpStatus: res.status || 0,
+              nextRetryAt: nextRetry,
+              incrementRetry: true,
+            });
+            await commitSqliteBatch([
+              {
+                kind: 'updateOutboxStatus',
+                opIds: batchOpIds,
+                status: 'failed',
+                lastError: errMsg,
+                httpStatus: res.status || 0,
+                nextRetryAt: nextRetry,
+                incrementRetry: true,
+              },
+            ]);
+            const errObj: any = new Error(errMsg);
+            errObj.httpStatus = res.status;
+            errObj.errorCode = res.data?.errorCode;
+            errObj.isTimeout = Boolean(res.isTimeout);
+            throw errObj;
+          }
+
+          lastResStatus = res.status || 200;
+          const ackedIds: string[] = Array.isArray(res.data.ackedOpIds) ? res.data.ackedOpIds : batchOpIds;
+          const rejectedOps: Array<{ opId: string; error?: string }> = Array.isArray(res.data.rejectedOps)
+            ? res.data.rejectedOps
+            : [];
+          const syncedAt = new Date().toISOString();
+
+          if (ackedIds.length > 0) {
+            updateMemoryOutboxStatus(targetUserId, ackedIds, 'synced', { syncedAt, httpStatus: lastResStatus });
+            await commitSqliteBatch([
+              {
+                kind: 'updateOutboxStatus',
+                opIds: ackedIds,
+                status: 'synced',
+                syncedAt,
+                httpStatus: lastResStatus,
+              },
+            ]);
+          }
+          if (rejectedOps.length > 0) {
+            const rejIds = rejectedOps.map((r) => r.opId).filter(Boolean);
+            const firstErr = rejectedOps[0]?.error || 'Server rejected operation';
+            updateMemoryOutboxStatus(targetUserId, rejIds, 'failed', {
+              lastError: firstErr,
+              httpStatus: lastResStatus,
+              incrementRetry: true,
+            });
+            await commitSqliteBatch([
+              {
+                kind: 'updateOutboxStatus',
+                opIds: rejIds,
+                status: 'failed',
+                lastError: firstErr,
+                httpStatus: lastResStatus,
+                incrementRetry: true,
+              },
+            ]);
+          }
+
+          if (typeof res.data.serverSeq === 'number' && res.data.serverSeq > latestServerSeq) {
+            latestServerSeq = res.data.serverSeq;
+            setUserServerSeq(targetUserId, latestServerSeq);
+          }
+
+          if (Array.isArray(res.data.deltaRecords) && res.data.deltaRecords.length > 0) {
+            await applyIncrementalDeltasLocally(targetUserId, res.data.deltaRecords);
+          }
+        }
+
+        // Pull remaining deltas via GET /api/sync/delta if ops succeeded (or queue was empty)
+        if (!usedLegacyMerge) {
+          let hasMoreDeltas = true;
+          let safetyLoop = 0;
+          while (hasMoreDeltas && safetyLoop < 20) {
+            safetyLoop++;
+            const deltaUrl = getFullApiUrl(`/api/sync/delta?sinceSeq=${latestServerSeq}&limit=250`);
+            const dispatchDelta = (authTok: string) =>
+              universalApiFetch(deltaUrl, {
+                method: 'GET',
+                headers: {
+                  Authorization: `Bearer ${authTok}`,
+                  'x-auth-token': authTok,
+                },
+                timeoutMs: 25000,
+              });
+
+            let deltaRes = await dispatchDelta(token);
+            if (deltaRes.status === 401) {
+              const refreshAttempt = await trySilentTokenRefresh(targetUserId);
+              if (refreshAttempt.refreshed && refreshAttempt.token) {
+                token = refreshAttempt.token;
+                deltaRes = await dispatchDelta(token);
+              }
+            }
+            if (deltaRes.status === 401) {
+              return await handle401Expired(deltaRes.data?.error || 'Unauthorized (401)');
+            }
+            if (deltaRes.status === 404 || deltaRes.status === 405) {
+              usedLegacyMerge = true;
+              break;
+            }
+            if (!deltaRes.ok || !deltaRes.data || !deltaRes.data.success) {
+              const errObj: any = new Error(deltaRes.data?.error || deltaRes.error || `HTTP ${deltaRes.status}`);
+              errObj.httpStatus = deltaRes.status;
+              errObj.errorCode = deltaRes.data?.errorCode;
+              errObj.isTimeout = Boolean(deltaRes.isTimeout);
+              throw errObj;
+            }
+
+            lastResStatus = deltaRes.status || 200;
+            const recs: SyncDeltaRecord[] = Array.isArray(deltaRes.data.records) ? deltaRes.data.records : [];
+            if (recs.length > 0) {
+              await applyIncrementalDeltasLocally(targetUserId, recs);
+            }
+            if (typeof deltaRes.data.serverSeq === 'number' && deltaRes.data.serverSeq > latestServerSeq) {
+              latestServerSeq = deltaRes.data.serverSeq;
+              setUserServerSeq(targetUserId, latestServerSeq);
+            }
+            hasMoreDeltas = Boolean(deltaRes.data.hasMore) && recs.length > 0;
+          }
+        }
+      } else {
+        usedLegacyMerge = true;
       }
 
-      if (res.ok && res.data && res.data.success) {
-        const resData = res.data;
-        if (resData.merged) {
-          if (!isValidIncomingCloudPackage(resData.dataPackage)) {
+      let legacyResponsePackage: UserAccountDataPackage | null = null;
+      if (usedLegacyMerge) {
+        const syncApiUrl = getFullApiUrl('/api/sync/merge');
+        const dispatchMerge = (authTok: string) =>
+          universalApiFetch(syncApiUrl, {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${authTok}`,
+              'x-auth-token': authTok,
+            },
+            body: {
+              userId: targetUserId,
+              token: authTok,
+              dataPackage: autoSyncUserAccount(targetUserId),
+            },
+            timeoutMs: 30000,
+          });
+
+        let res = await dispatchMerge(token);
+        if (res.status === 401) {
+          const refreshAttempt = await trySilentTokenRefresh(targetUserId);
+          if (refreshAttempt.refreshed && refreshAttempt.token) {
+            token = refreshAttempt.token;
+            res = await dispatchMerge(token);
+          }
+        }
+        if (res.status === 401) {
+          return await handle401Expired(res.data?.error || 'Unauthorized (401)');
+        }
+        if (!res.ok || !res.data || !res.data.success) {
+          const errorDetail = res.data?.error || res.error || `HTTP ${res.status}`;
+          const errObj: any = new Error(errorDetail);
+          errObj.httpStatus = res.status;
+          errObj.errorCode = res.data?.errorCode;
+          errObj.isTimeout = Boolean(res.isTimeout);
+          throw errObj;
+        }
+        lastResStatus = res.status || 200;
+        if (res.data.merged) {
+          if (!isValidIncomingCloudPackage(res.data.dataPackage)) {
             const errObj: any = new Error('Malformed or partial cloud dataPackage rejected');
             errObj.httpStatus = res.status || 200;
             errObj.errorCode = 'MALFORMED_CLOUD_PACKAGE';
             throw errObj;
           }
-          const restoreRes = db.restoreAccountData(targetUserId, resData.dataPackage);
+          const restoreRes = db.restoreAccountData(targetUserId, res.data.dataPackage);
           if (!restoreRes.success) {
             const errObj: any = new Error(restoreRes.message || 'Local merge apply failed');
             errObj.httpStatus = res.status || 200;
@@ -2258,71 +2857,82 @@ export async function performFullSync(
             throw errObj;
           }
         }
-
-        const latestQ = getSyncQueueState(targetUserId);
-        const hasConcurrentEdits = latestQ.localMutationSeq > startSeq;
-        saveSyncQueueState({
-          ...latestQ,
-          lastSyncedMutationSeq: Math.max(latestQ.lastSyncedMutationSeq, startSeq),
-          dirtySince: hasConcurrentEdits ? latestQ.dirtySince : null,
-          consecutiveFailures: 0,
-          nextRetryAt: null,
-          lastError: null,
-          lastHttpStatus: res.status || 200,
-          authExpired: false,
-          inFlightStartedAt: null,
-          lastAttemptAt: new Date().toISOString(),
-        });
-        logPersistenceDiag('sync_success', `seq=${startSeq} concurrent=${hasConcurrentEdits}`, targetUserId);
-
-        const nextSync = config.frequency !== 'off' ? calculateNextSyncTime(config.frequency) : null;
-        const finalPackage = (resData.dataPackage || localPackage) as UserAccountDataPackage;
-
-        saveAutoSyncConfig(
-          {
-            status: 'success',
-            statusMessage: 'تمت المزامنة السحابية بنجاح وتحديث كافة البيانات في قاعدة البيانات السحابية الدائمة',
-            lastSyncTime: finalPackage.lastSyncTime || new Date().toISOString(),
-            nextSyncTime: nextSync,
-            autoRetryOnReconnect: false,
-            hasPendingChanges: hasConcurrentEdits,
-            lastErrorCode: undefined,
-          },
-          targetUserId
-        );
-
-        try {
-          notificationDomainHooks?.onSyncOutcome?.({
-            outcome: 'success',
-            isManual,
-            userId: targetUserId,
-          });
-        } catch {}
-
-        // If user modified data while sync was in-flight, schedule immediate follow-up push!
-        if (hasConcurrentEdits) {
-          scheduleBackgroundCloudSync(targetUserId, 120);
+        if (isSqliteBooted()) {
+          const remaining = getMemoryOutboxOps(targetUserId).map((o) => o.opId);
+          if (remaining.length > 0) {
+            const syncedAt = new Date().toISOString();
+            updateMemoryOutboxStatus(targetUserId, remaining, 'synced', { syncedAt, httpStatus: lastResStatus });
+            await commitSqliteBatch([{ kind: 'updateOutboxStatus', opIds: remaining, status: 'synced', syncedAt, httpStatus: lastResStatus }]);
+          }
         }
-
-        return {
-          success: true,
-          httpStatus: res.status || 200,
-          message: `تمت المزامنة وحفظ البيانات سحابياً بنجاح (${finalPackage.stats?.totalStudents || 0} طالب، ${finalPackage.stats?.totalGroups || 0} مجموعة، ${finalPackage.stats?.totalSessions || 0} حصة).`,
-          dataPackage: finalPackage,
-        };
-      } else {
-        const errorDetail = res.data?.error || res.error || `HTTP ${res.status}`;
-        const errObj: any = new Error(errorDetail);
-        errObj.httpStatus = res.status;
-        errObj.errorCode = res.data?.errorCode;
-        errObj.isTimeout = Boolean(res.isTimeout);
-        throw errObj;
+        legacyResponsePackage = res.data.dataPackage || null;
       }
+
+      const latestQ = getSyncQueueState(targetUserId);
+      const outboxSummary = isSqliteBooted() ? getOutboxSummaryForUser(targetUserId, latestQ) : null;
+      const hasConcurrentEdits = latestQ.localMutationSeq > startSeq || (outboxSummary?.totalUnsyncedCount || 0) > 0;
+      const nextQueue = saveSyncQueueState({
+        ...latestQ,
+        lastSyncedMutationSeq: Math.max(latestQ.lastSyncedMutationSeq, startSeq),
+        dirtySince: hasConcurrentEdits ? (latestQ.dirtySince || new Date().toISOString()) : null,
+        consecutiveFailures: 0,
+        nextRetryAt: null,
+        lastError: null,
+        lastHttpStatus: lastResStatus,
+        authExpired: false,
+        inFlightStartedAt: null,
+        lastAttemptAt: new Date().toISOString(),
+      });
+      await syncNativeCredentialsHelper({ userId: targetUserId, authExpired: false }).catch(() => {});
+
+      const finalPackage = (legacyResponsePackage || autoSyncUserAccount(targetUserId)) as UserAccountDataPackage;
+      const nextSync = config.frequency !== 'off' ? calculateNextSyncTime(config.frequency) : null;
+      const remainingUnsynced = outboxSummary?.totalUnsyncedCount ?? (hasConcurrentEdits ? 1 : 0);
+
+      logPersistenceDiag('sync_success', `seq=${startSeq} remainingUnsynced=${remainingUnsynced} serverSeq=${latestServerSeq}`, targetUserId);
+
+      saveAutoSyncConfig(
+        {
+          status: remainingUnsynced > 0 ? 'saved_locally' : 'success',
+          statusMessage:
+            remainingUnsynced > 0
+              ? 'تمت المزامنة الجزئية وتوجد تعديلات جديدة محفوظة محلياً بانتظار الإرسال'
+              : 'تمت المزامنة السحابية بنجاح وتحديث كافة البيانات في قاعدة البيانات السحابية الدائمة',
+          lastSyncTime: finalPackage.lastSyncTime || new Date().toISOString(),
+          nextSyncTime: nextSync,
+          autoRetryOnReconnect: remainingUnsynced > 0,
+          hasPendingChanges: remainingUnsynced > 0 || nextQueue.localMutationSeq > nextQueue.lastSyncedMutationSeq,
+          pendingCount: outboxSummary?.pendingCount ?? 0,
+          failedCount: outboxSummary?.failedCount ?? 0,
+          lastServerSeq: latestServerSeq,
+          lastErrorCode: undefined,
+        },
+        targetUserId
+      );
+
+      try {
+        notificationDomainHooks?.onSyncOutcome?.({
+          outcome: 'success',
+          isManual,
+          userId: targetUserId,
+        });
+      } catch {}
+
+      if (hasConcurrentEdits && (outboxSummary?.failedCount || 0) === 0) {
+        scheduleBackgroundCloudSync(targetUserId, 150);
+      }
+
+      return {
+        success: true,
+        httpStatus: lastResStatus,
+        message: `تمت المزامنة وحفظ البيانات سحابياً بنجاح (${finalPackage.stats?.totalStudents || 0} طالب، ${finalPackage.stats?.totalGroups || 0} مجموعة، ${finalPackage.stats?.totalSessions || 0} حصة).`,
+        dataPackage: finalPackage,
+      };
     } catch (netErr: any) {
       const httpStatus = typeof netErr?.httpStatus === 'number' ? netErr.httpStatus : 0;
       const isTimeout = Boolean(netErr?.isTimeout) || netErr?.name === 'AbortError' || /timeout|timed out/i.test(String(netErr?.message || ''));
       const failureReason = isTimeout ? 'Request timed out' : netErr?.message || 'Network fetch error';
-      console.warn(`[Sync] Sync failure (HTTP ${httpStatus}): ${failureReason}. Preserving local offline backup & dirty queue.`);
+      console.warn(`[Sync] Sync failure (HTTP ${httpStatus}): ${failureReason}. Preserving local SQLite data & outbox.`);
 
       const latestQ = getSyncQueueState(targetUserId);
       const nextFailures = (latestQ.consecutiveFailures || 0) + 1;
@@ -2341,6 +2951,8 @@ export async function performFullSync(
       });
       logPersistenceDiag('sync_fail', `http=${httpStatus} ${failureReason} (attempt #${nextFailures})`, targetUserId);
 
+      const outboxSummary = isSqliteBooted() ? getOutboxSummaryForUser(targetUserId, latestQ) : null;
+      const hasPending = (outboxSummary?.totalUnsyncedCount || 0) > 0 || latestQ.localMutationSeq > latestQ.lastSyncedMutationSeq;
       const isHttpServerError = httpStatus >= 400 || httpStatus === 200;
       const isPayloadLimitError =
         httpStatus === 413 ||
@@ -2361,7 +2973,9 @@ export async function performFullSync(
             statusMessage: statusMsg,
             lastSyncTime: localPackage.lastSyncTime,
             autoRetryOnReconnect: true,
-            hasPendingChanges: latestQ.localMutationSeq > latestQ.lastSyncedMutationSeq,
+            hasPendingChanges: hasPending,
+            pendingCount: outboxSummary?.pendingCount ?? 0,
+            failedCount: outboxSummary?.failedCount ?? 0,
             lastErrorCode: netErr?.errorCode || `HTTP_${httpStatus}`,
           },
           targetUserId
@@ -2397,7 +3011,9 @@ export async function performFullSync(
             : 'محفوظ محلياً بأمان - لا يوجد اتصال إنترنت (ستتم المزامنة السحابية فور عودة الاتصال)',
           lastSyncTime: localPackage.lastSyncTime,
           autoRetryOnReconnect: true,
-          hasPendingChanges: latestQ.localMutationSeq > latestQ.lastSyncedMutationSeq,
+          hasPendingChanges: hasPending,
+          pendingCount: outboxSummary?.pendingCount ?? 0,
+          failedCount: outboxSummary?.failedCount ?? 0,
           lastErrorCode: isTimeout ? 'REQUEST_TIMEOUT' : failureReason.slice(0, 64),
         },
         targetUserId
@@ -2487,6 +3103,9 @@ export async function pullCloudDataPackageFromServer(
           return { success: false, error: 'Malformed or partial cloud dataPackage received from server' };
         }
         db.restoreAccountData(targetUserId, data.dataPackage);
+        if (isSqliteBooted() && typeof data.dataPackage.serverSeq === 'number') {
+          setUserServerSeq(targetUserId, data.dataPackage.serverSeq);
+        }
         return { success: true, dataPackage: data.dataPackage };
       }
       return { success: true, dataPackage: null };
@@ -2532,13 +3151,18 @@ export async function loginWithServerApi(credentials: {
 }
 
 export async function runAutoSyncSchedulerTick(forceIgnoreRetryBackoff = false): Promise<boolean> {
-  if (typeof localStorage === 'undefined') return false;
+  if (typeof window !== 'undefined' && !isSqliteBooted()) {
+    return false;
+  }
+  if (typeof localStorage === 'undefined' && !isSqliteBooted()) return false;
   const activeUserId = getActiveUserId();
   const q = getSyncQueueState(activeUserId);
   if (q.authExpired) return false;
   if (inFlightSyncMap.has(activeUserId)) return false;
 
-  const hasDirty = q.localMutationSeq > q.lastSyncedMutationSeq;
+  const hasDirty =
+    q.localMutationSeq > q.lastSyncedMutationSeq ||
+    (isSqliteBooted() && getMemoryOutboxOps(activeUserId).length > 0);
   const retryReady = forceIgnoreRetryBackoff || !q.nextRetryAt || Date.now() >= new Date(q.nextRetryAt).getTime();
 
   if (hasDirty && retryReady && getAuthTokenForUser(activeUserId)) {
@@ -2559,7 +3183,7 @@ export async function runAutoSyncSchedulerTick(forceIgnoreRetryBackoff = false):
 
 export async function recoverUserFromIndexedDBMirror(userId?: string): Promise<boolean> {
   const uid = userId || getActiveUserId();
-  if (typeof localStorage === 'undefined') return false;
+  if (typeof localStorage === 'undefined' && !isSqliteBooted()) return false;
   try {
     const hasPrimary =
       getStudentsSnapshot(uid).list.length > 0 ||
@@ -2600,9 +3224,10 @@ export function initAutoSyncScheduler(): void {
   // 1. إعادة المحاولة فور عودة الاتصال بالإنترنت (عبر Network utility)
   onNetworkReconnected(() => {
     console.log('[Scheduler] onNetworkReconnected event fired! Checking for pending sync...');
+    if (!isSqliteBooted()) return;
     const activeUserId = getActiveUserId();
     const config = getAutoSyncConfig(activeUserId);
-    const hasDirty = hasPendingCloudSync(activeUserId);
+    const hasDirty = hasPendingCloudSync(activeUserId) || getMemoryOutboxOps(activeUserId).length > 0;
     if (hasDirty || config.autoRetryOnReconnect || config.status === 'offline_deferred') {
       performFullSync(activeUserId, false).catch((err) => console.warn('[Scheduler] Auto sync on reconnect failed:', err));
     }
@@ -2623,10 +3248,12 @@ export function initAutoSyncScheduler(): void {
     } catch {}
   }
 
-  // Startup immediate check: flush any dirty local queue left over from process termination / restart mid-sync
-  setTimeout(() => {
-    runAutoSyncSchedulerTick(true).catch(() => {});
-  }, 800);
+  // Startup check triggers after initLocalDatabase finishes booting SQLite
+  if (isSqliteBooted()) {
+    setTimeout(() => {
+      runAutoSyncSchedulerTick(true).catch(() => {});
+    }, 300);
+  }
 
   // 2. فحص المزامنة المجدولة أو المعلقة عند فتح التطبيق أو عودته للواجهة (Android Resume / Tab active)
   if (typeof document !== 'undefined') {
@@ -2709,16 +3336,16 @@ export function formatSyncStatusArabic(
     if (statusReason === 'api_unreachable') {
       return {
         label: isEn
-          ? 'Deferred - Cannot reach Cloud Server (Data saved safely locally)'
-          : 'مؤجل - تعذر الوصول للسيرفر السحابي (البيانات محفوظة محلياً)',
+          ? 'Saved locally · Waiting for cloud server'
+          : 'محفوظ محلياً · تعذر الوصول للسيرفر السحابي',
         badgeClass: 'bg-[#0F2A4A]/12 text-[#0F2A4A] border border-[#0F2A4A]/30',
         iconType: 'offline',
       };
     }
     return {
       label: isEn
-        ? 'Deferred - No Internet connection (Data saved safely locally)'
-        : 'مؤجل - لا يوجد اتصال بالإنترنت (البيانات محفوظة محلياً)',
+        ? 'Saved locally · Waiting for internet'
+        : 'محفوظ محلياً بأمان · بانتظار الإنترنت',
       badgeClass: 'bg-[#0F2A4A]/12 text-[#0F2A4A] border border-[#0F2A4A]/30',
       iconType: 'offline',
     };
@@ -2730,6 +3357,14 @@ export function formatSyncStatusArabic(
         label: isEn ? 'Syncing data with cloud...' : 'جاري مزامنة البيانات مع السحابة...',
         badgeClass: 'bg-[#17375E]/12 text-[#17375E] border border-[#17375E]/30',
         iconType: 'syncing',
+      };
+    case 'saved_locally':
+      return {
+        label: isEn
+          ? 'Saved locally · Waiting for cloud sync'
+          : 'محفوظ محلياً · بانتظار المزامنة السحابية',
+        badgeClass: 'bg-amber-500/12 text-amber-800 border border-amber-500/30',
+        iconType: 'offline',
       };
     case 'success':
     case 'idle':
@@ -3145,7 +3780,7 @@ export const db = {
     return getStudentsSnapshot(userId).archivedList;
   },
 
-  archiveStudent: (id: string, reason?: string): void => {
+  archiveStudent: (id: string, reason?: string): void => runInSqliteScope(() => {
     const activeUserId = getActiveUserId();
     const now = new Date().toISOString();
     const students = getList<Student>(STORAGE_KEYS.STUDENTS, []);
@@ -3179,9 +3814,9 @@ export const db = {
     try {
       notificationDomainHooks?.onScheduleChanged?.(activeUserId);
     } catch {}
-  },
+  }),
 
-  restoreStudent: (id: string): Student | undefined => {
+  restoreStudent: (id: string): Student | undefined => runInSqliteScope(() => {
     const activeUserId = getActiveUserId();
     const now = new Date().toISOString();
     const students = getList<Student>(STORAGE_KEYS.STUDENTS, []);
@@ -3217,53 +3852,54 @@ export const db = {
       notificationDomainHooks?.onScheduleChanged?.(activeUserId);
     } catch {}
     return restored;
-  },
+  }),
 
   deleteStudentPermanently: (id: string): void => {
     const activeUserId = getActiveUserId();
+    runInSqliteScope(() => {
+      // 1. Add tombstone for student
+      addDeletionTombstone('student', id, activeUserId);
 
-    // 1. Add tombstone for student
-    addDeletionTombstone('student', id, activeUserId);
+      // 2. Cascade tombstones for associated enrollments
+      const enrollments = getList<Enrollment>(STORAGE_KEYS.ENROLLMENTS, []);
+      const studentEnrollments = enrollments.filter((e) => e.studentId === id);
+      studentEnrollments.forEach((e) => addDeletionTombstone('enrollment', e.id, activeUserId));
 
-    // 2. Cascade tombstones for associated enrollments
-    const enrollments = getList<Enrollment>(STORAGE_KEYS.ENROLLMENTS, []);
-    const studentEnrollments = enrollments.filter((e) => e.studentId === id);
-    studentEnrollments.forEach((e) => addDeletionTombstone('enrollment', e.id, activeUserId));
+      // 3. Cascade tombstones for associated payments
+      const payments = getList<Payment>(STORAGE_KEYS.PAYMENTS, []);
+      const studentPayments = payments.filter((p) => p.studentId === id);
+      studentPayments.forEach((p) => addDeletionTombstone('payment', p.id, activeUserId));
 
-    // 3. Cascade tombstones for associated payments
-    const payments = getList<Payment>(STORAGE_KEYS.PAYMENTS, []);
-    const studentPayments = payments.filter((p) => p.studentId === id);
-    studentPayments.forEach((p) => addDeletionTombstone('payment', p.id, activeUserId));
+      // 4. Cascade tombstones for associated attendance
+      const attendance = getList<Attendance>(STORAGE_KEYS.ATTENDANCE, []);
+      const studentAtt = attendance.filter((a) => a.studentId === id);
+      studentAtt.forEach((a) => addDeletionTombstone('attendance', a.id, activeUserId));
 
-    // 4. Cascade tombstones for associated attendance
-    const attendance = getList<Attendance>(STORAGE_KEYS.ATTENDANCE, []);
-    const studentAtt = attendance.filter((a) => a.studentId === id);
-    studentAtt.forEach((a) => addDeletionTombstone('attendance', a.id, activeUserId));
+      // 5. Cascade tombstones for behavior logs
+      const behaviorLogs = getList<StudentBehaviorLog>(STORAGE_KEYS.BEHAVIOR_LOGS, []);
+      const studentBehaviors = behaviorLogs.filter((b) => b.studentId === id);
+      studentBehaviors.forEach((b) => addDeletionTombstone('behaviorLog', b.id, activeUserId));
 
-    // 5. Cascade tombstones for behavior logs
-    const behaviorLogs = getList<StudentBehaviorLog>(STORAGE_KEYS.BEHAVIOR_LOGS, []);
-    const studentBehaviors = behaviorLogs.filter((b) => b.studentId === id);
-    studentBehaviors.forEach((b) => addDeletionTombstone('behaviorLog', b.id, activeUserId));
+      // 6. Cascade tombstones for private sessions created exclusively for this student
+      const sessions = getList<Session>(STORAGE_KEYS.SESSIONS, []);
+      const privSessions = sessions.filter((s) => s.studentId === id);
+      privSessions.forEach((s) => addDeletionTombstone('session', s.id, activeUserId));
+      const privSessionIds = new Set(privSessions.map((s) => s.id));
 
-    // 6. Cascade tombstones for private sessions created exclusively for this student
-    const sessions = getList<Session>(STORAGE_KEYS.SESSIONS, []);
-    const privSessions = sessions.filter((s) => s.studentId === id);
-    privSessions.forEach((s) => addDeletionTombstone('session', s.id, activeUserId));
-    const privSessionIds = new Set(privSessions.map((s) => s.id));
+      // 7. Update local storage
+      const list = getList<Student>(STORAGE_KEYS.STUDENTS, []).filter((s) => s.id !== id);
+      saveList(STORAGE_KEYS.STUDENTS, list);
+      saveList(STORAGE_KEYS.ENROLLMENTS, enrollments.filter((e) => e.studentId !== id));
+      saveList(STORAGE_KEYS.PAYMENTS, payments.filter((p) => p.studentId !== id));
+      saveList(STORAGE_KEYS.ATTENDANCE, attendance.filter((a) => a.studentId !== id && !privSessionIds.has(a.sessionId)));
+      saveList(STORAGE_KEYS.BEHAVIOR_LOGS, behaviorLogs.filter((b) => b.studentId !== id));
+      saveList(STORAGE_KEYS.SESSIONS, sessions.filter((s) => s.studentId !== id));
 
-    // 7. Update local storage
-    const list = getList<Student>(STORAGE_KEYS.STUDENTS, []).filter((s) => s.id !== id);
-    saveList(STORAGE_KEYS.STUDENTS, list);
-    saveList(STORAGE_KEYS.ENROLLMENTS, enrollments.filter((e) => e.studentId !== id));
-    saveList(STORAGE_KEYS.PAYMENTS, payments.filter((p) => p.studentId !== id));
-    saveList(STORAGE_KEYS.ATTENDANCE, attendance.filter((a) => a.studentId !== id && !privSessionIds.has(a.sessionId)));
-    saveList(STORAGE_KEYS.BEHAVIOR_LOGS, behaviorLogs.filter((b) => b.studentId !== id));
-    saveList(STORAGE_KEYS.SESSIONS, sessions.filter((s) => s.studentId !== id));
-
-    recordMutationAndScheduleSync(activeUserId);
-    try {
-      notificationDomainHooks?.onScheduleChanged?.(activeUserId);
-    } catch {}
+      recordMutationAndScheduleSync(activeUserId);
+      try {
+        notificationDomainHooks?.onScheduleChanged?.(activeUserId);
+      } catch {}
+    });
     performFullSync(activeUserId, false).catch(() => {});
   },
 
@@ -3310,36 +3946,37 @@ export const db = {
 
   deleteGroup: (id: string): void => {
     const activeUserId = getActiveUserId();
+    runInSqliteScope(() => {
+      // 1. Tombstone group
+      addDeletionTombstone('group', id, activeUserId);
 
-    // 1. Tombstone group
-    addDeletionTombstone('group', id, activeUserId);
+      // 2. Cascade tombstone enrollments
+      const enrollments = getList<Enrollment>(STORAGE_KEYS.ENROLLMENTS, []);
+      const groupEnrollments = enrollments.filter((e) => e.groupId === id);
+      groupEnrollments.forEach((e) => addDeletionTombstone('enrollment', e.id, activeUserId));
 
-    // 2. Cascade tombstone enrollments
-    const enrollments = getList<Enrollment>(STORAGE_KEYS.ENROLLMENTS, []);
-    const groupEnrollments = enrollments.filter((e) => e.groupId === id);
-    groupEnrollments.forEach((e) => addDeletionTombstone('enrollment', e.id, activeUserId));
+      // 3. Cascade tombstone sessions & attendance
+      const sessions = getList<Session>(STORAGE_KEYS.SESSIONS, []);
+      const groupSessions = sessions.filter((s) => s.groupId === id);
+      groupSessions.forEach((s) => addDeletionTombstone('session', s.id, activeUserId));
 
-    // 3. Cascade tombstone sessions & attendance
-    const sessions = getList<Session>(STORAGE_KEYS.SESSIONS, []);
-    const groupSessions = sessions.filter((s) => s.groupId === id);
-    groupSessions.forEach((s) => addDeletionTombstone('session', s.id, activeUserId));
+      const sessionIds = new Set(groupSessions.map((s) => s.id));
+      const attendance = getList<Attendance>(STORAGE_KEYS.ATTENDANCE, []);
+      const groupAtt = attendance.filter((a) => sessionIds.has(a.sessionId));
+      groupAtt.forEach((a) => addDeletionTombstone('attendance', a.id, activeUserId));
 
-    const sessionIds = new Set(groupSessions.map((s) => s.id));
-    const attendance = getList<Attendance>(STORAGE_KEYS.ATTENDANCE, []);
-    const groupAtt = attendance.filter((a) => sessionIds.has(a.sessionId));
-    groupAtt.forEach((a) => addDeletionTombstone('attendance', a.id, activeUserId));
+      // 4. Update local storage
+      const list = getList<Group>(STORAGE_KEYS.GROUPS, []).filter((g) => g.id !== id);
+      saveList(STORAGE_KEYS.GROUPS, list);
+      saveList(STORAGE_KEYS.ENROLLMENTS, enrollments.filter((e) => e.groupId !== id));
+      saveList(STORAGE_KEYS.SESSIONS, sessions.filter((s) => s.groupId !== id));
+      saveList(STORAGE_KEYS.ATTENDANCE, attendance.filter((a) => !sessionIds.has(a.sessionId)));
 
-    // 4. Update local storage
-    const list = getList<Group>(STORAGE_KEYS.GROUPS, []).filter((g) => g.id !== id);
-    saveList(STORAGE_KEYS.GROUPS, list);
-    saveList(STORAGE_KEYS.ENROLLMENTS, enrollments.filter((e) => e.groupId !== id));
-    saveList(STORAGE_KEYS.SESSIONS, sessions.filter((s) => s.groupId !== id));
-    saveList(STORAGE_KEYS.ATTENDANCE, attendance.filter((a) => !sessionIds.has(a.sessionId)));
-
-    recordMutationAndScheduleSync(activeUserId);
-    try {
-      notificationDomainHooks?.onScheduleChanged?.(activeUserId);
-    } catch {}
+      recordMutationAndScheduleSync(activeUserId);
+      try {
+        notificationDomainHooks?.onScheduleChanged?.(activeUserId);
+      } catch {}
+    });
     performFullSync(activeUserId, false).catch(() => {});
   },
 
@@ -3453,7 +4090,7 @@ export const db = {
       vacationPeriods?: VacationPeriod[];
       joinedAt?: string;
     }
-  ): { group?: Group; enrollment: Enrollment } => {
+  ): { group?: Group; enrollment: Enrollment } => runInSqliteScope(() => {
     const student = db.getStudentById(studentId);
     const resolvedBilling: BillingType = options.billingType || (options.billingMode as any) || 'prepaid';
     const resolvedMode: BillingMode = options.billingMode || (options.billingType as any) || 'prepaid';
@@ -3559,7 +4196,7 @@ export const db = {
     } catch {}
 
     return { enrollment: newEnrollment };
-  },
+  }),
 
   enrollStudent: (
     studentId: string,
@@ -3794,7 +4431,7 @@ export const db = {
     sessionStatus?: 'completed' | 'cancelled' | 'scheduled';
     behaviorRating?: BehaviorRating;
     homeworkRating?: HomeworkRating;
-  }): Session[] => {
+  }): Session[] => runInSqliteScope(() => {
     const activeUserId = getActiveUserId();
     const count = Math.max(0.25, Number(params.sessionUnits ?? params.sessionCount) || 1);
     const student = db.getStudentById(params.studentId);
@@ -3947,12 +4584,12 @@ export const db = {
     db.saveAttendanceBatch(newSession.id, [attendanceRec]);
 
     return createdSessions;
-  },
+  }),
 
   /**
    * تسجيل حصة أو أكثر لعدة طلاب دفعة واحدة، مع احتساب النظام المالي والتسعير الخاص بكل طالب
    */
-  recordBulkSessionsForStudents: (params: BulkCreateSessionsParams): BulkCreateSessionsResult => {
+  recordBulkSessionsForStudents: (params: BulkCreateSessionsParams): BulkCreateSessionsResult => runInSqliteScope(() => {
     const activeUserId = getActiveUserId();
     const count = Math.max(1, Math.floor(params.sessionCount || 1));
     const idempotencyKey = params.idempotencyKey?.trim();
@@ -4164,53 +4801,54 @@ export const db = {
     }
 
     return finalResult;
-  },
+  }),
 
   deleteSession: (id: string): void => {
     const activeUserId = getActiveUserId();
+    runInSqliteScope(() => {
+      // 1. Tombstone session
+      addDeletionTombstone('session', id, activeUserId);
 
-    // 1. Tombstone session
-    addDeletionTombstone('session', id, activeUserId);
+      // 2. Cascade tombstones for attendance and refund credit if prepaid
+      const attendance = getList<Attendance>(STORAGE_KEYS.ATTENDANCE, []);
+      const sessionAtt = attendance.filter((a) => a.sessionId === id);
+      sessionAtt.forEach((a) => addDeletionTombstone('attendance', a.id, activeUserId));
 
-    // 2. Cascade tombstones for attendance and refund credit if prepaid
-    const attendance = getList<Attendance>(STORAGE_KEYS.ATTENDANCE, []);
-    const sessionAtt = attendance.filter((a) => a.sessionId === id);
-    sessionAtt.forEach((a) => addDeletionTombstone('attendance', a.id, activeUserId));
-
-    sessionAtt.forEach((att) => {
-      const isCharged = att.isCharged !== undefined ? att.isCharged : (att.status === 'present' || att.status === 'late' || att.status === 'absent_charged' || att.status === 'absent');
-      if (isCharged) {
-        const enrollments = db.getEnrollments();
-        const enr = enrollments.find((e) => e.id === att.enrollmentId || (e.studentId === att.studentId));
-        if (enr && (enr.billingMode === 'prepaid' || enr.billingType === 'prepaid' || enr.billingType === 'per_session')) {
-          const balanceBefore = enr.sessionCredit || 0;
-          enr.sessionCredit = balanceBefore + 1;
-          db.updateEnrollment(enr);
-          db.addCreditLog({
-            enrollmentId: enr.id,
-            studentId: enr.studentId,
-            groupId: enr.groupId,
-            type: 'refund',
-            sessionsDelta: 1,
-            balanceBefore,
-            balanceAfter: enr.sessionCredit,
-            reason: 'استرجاع رصيد حصة: تم حذف الحصة',
-            date: toLocalISODate(),
-            sessionId: id,
-          });
+      sessionAtt.forEach((att) => {
+        const isCharged = att.isCharged !== undefined ? att.isCharged : (att.status === 'present' || att.status === 'late' || att.status === 'absent_charged' || att.status === 'absent');
+        if (isCharged) {
+          const enrollments = db.getEnrollments();
+          const enr = enrollments.find((e) => e.id === att.enrollmentId || (e.studentId === att.studentId));
+          if (enr && (enr.billingMode === 'prepaid' || enr.billingType === 'prepaid' || enr.billingType === 'per_session')) {
+            const balanceBefore = enr.sessionCredit || 0;
+            enr.sessionCredit = balanceBefore + 1;
+            db.updateEnrollment(enr);
+            db.addCreditLog({
+              enrollmentId: enr.id,
+              studentId: enr.studentId,
+              groupId: enr.groupId,
+              type: 'refund',
+              sessionsDelta: 1,
+              balanceBefore,
+              balanceAfter: enr.sessionCredit,
+              reason: 'استرجاع رصيد حصة: تم حذف الحصة',
+              date: toLocalISODate(),
+              sessionId: id,
+            });
+          }
         }
-      }
+      });
+
+      const list = getList<Session>(STORAGE_KEYS.SESSIONS, []).filter((s) => s.id !== id);
+      saveList(STORAGE_KEYS.SESSIONS, list);
+
+      const remainingAtt = attendance.filter((a) => a.sessionId !== id);
+      saveList(STORAGE_KEYS.ATTENDANCE, remainingAtt);
+      recordMutationAndScheduleSync(activeUserId);
+      try {
+        notificationDomainHooks?.onScheduleChanged?.(activeUserId);
+      } catch {}
     });
-
-    const list = getList<Session>(STORAGE_KEYS.SESSIONS, []).filter((s) => s.id !== id);
-    saveList(STORAGE_KEYS.SESSIONS, list);
-
-    const remainingAtt = attendance.filter((a) => a.sessionId !== id);
-    saveList(STORAGE_KEYS.ATTENDANCE, remainingAtt);
-    recordMutationAndScheduleSync(activeUserId);
-    try {
-      notificationDomainHooks?.onScheduleChanged?.(activeUserId);
-    } catch {}
     performFullSync(activeUserId, false).catch(() => {});
   },
 
@@ -4253,7 +4891,7 @@ export const db = {
   /**
    * حفظ دفعة الحضور مع تحديث رصيد الحصص الدفع المسبق وسجل الحركات
    */
-  saveAttendanceBatch: (sessionId: string, records: Attendance[]): void => {
+  saveAttendanceBatch: (sessionId: string, records: Attendance[]): void => runInSqliteScope(() => {
     const activeUserId = getActiveUserId();
     const session = db.getSessionById(sessionId);
     const existingAll = getList<Attendance>(STORAGE_KEYS.ATTENDANCE, []);
@@ -4396,7 +5034,7 @@ export const db = {
         userId: activeUserId,
       });
     } catch {}
-  },
+  }),
 
   // 6. Payments Engine (نظام المدفوعات والتحصيلات المتطور)
   getPayments: (userId?: string): Payment[] => {
@@ -4423,7 +5061,7 @@ export const db = {
   /**
    * تسجيل دفعة مالية مع تنفيذ قواعد المحاسبة، رصيد الحصص، ورصيد العمليات
    */
-  recordPayment: (paymentData: Omit<Payment, 'id' | 'createdAt'>): Payment => {
+  recordPayment: (paymentData: Omit<Payment, 'id' | 'createdAt'>): Payment => runInSqliteScope(() => {
     const activeUserId = getActiveUserId();
     const payments = getList<Payment>(STORAGE_KEYS.PAYMENTS, []);
     const enrollments = db.getEnrollments();
@@ -4645,7 +5283,7 @@ export const db = {
       });
     } catch {}
     return newPayment;
-  },
+  }),
 
   savePayment: (payment: Payment): void => {
     const activeUserId = getActiveUserId();
@@ -4687,7 +5325,7 @@ export const db = {
   getTeacherProfile: (userId?: string): TeacherProfile => {
     const currentUserId = userId || getActiveUserId();
     try {
-      const rawUser = localStorage.getItem(`${STORAGE_KEYS.TEACHER_PROFILE}_${currentUserId}`);
+      const rawUser = readKv(`${STORAGE_KEYS.TEACHER_PROFILE}_${currentUserId}`);
       if (rawUser) return JSON.parse(rawUser);
     } catch {}
 
@@ -4705,7 +5343,7 @@ export const db = {
     }
 
     try {
-      const rawDefault = localStorage.getItem(STORAGE_KEYS.TEACHER_PROFILE);
+      const rawDefault = readKv(STORAGE_KEYS.TEACHER_PROFILE);
       if (rawDefault) return JSON.parse(rawDefault);
     } catch {}
 
@@ -4715,10 +5353,24 @@ export const db = {
   saveTeacherProfile: (profile: TeacherProfile, userId?: string): void => {
     const currentUserId = userId || getActiveUserId();
     try {
-      localStorage.setItem(`${STORAGE_KEYS.TEACHER_PROFILE}_${currentUserId}`, JSON.stringify(profile));
-      if (currentUserId === 'acc_master_teacher') {
-        localStorage.setItem(STORAGE_KEYS.TEACHER_PROFILE, JSON.stringify(profile));
-      }
+      const json = JSON.stringify(profile);
+      runInSqliteScope(() => {
+        writeKv(`${STORAGE_KEYS.TEACHER_PROFILE}_${currentUserId}`, json, currentUserId);
+        if (currentUserId === 'acc_master_teacher') {
+          writeKv(STORAGE_KEYS.TEACHER_PROFILE, json, currentUserId);
+        }
+        if (isSqliteBooted() && suppressMutationDirtyDepth === 0) {
+          const op = buildOutboxOp({
+            userId: currentUserId,
+            entityType: 'teacherProfile',
+            entityId: 'profile',
+            opType: 'upsert',
+            payload: profile,
+          });
+          upsertMemoryOutboxOps(currentUserId, [op]);
+          stagedOutboxOps.push(op);
+        }
+      });
       syncDirtyCounter++;
       recordMutationAndScheduleSync(currentUserId, 'teacher_profile');
     } catch {}
@@ -4731,9 +5383,9 @@ export const db = {
   getNotificationSettings: (userId?: string): NotificationSettings => {
     const currentUserId = userId || getActiveUserId();
     try {
-      const scoped = localStorage.getItem(`${STORAGE_KEYS.NOTIFICATION_SETTINGS}_${currentUserId}`);
+      const scoped = readKv(`${STORAGE_KEYS.NOTIFICATION_SETTINGS}_${currentUserId}`);
       if (scoped) return { ...DEFAULT_NOTIFICATION_SETTINGS, ...JSON.parse(scoped) };
-      const rawDefault = localStorage.getItem(STORAGE_KEYS.NOTIFICATION_SETTINGS);
+      const rawDefault = readKv(STORAGE_KEYS.NOTIFICATION_SETTINGS);
       if (rawDefault) return { ...DEFAULT_NOTIFICATION_SETTINGS, ...JSON.parse(rawDefault) };
     } catch {}
     return DEFAULT_NOTIFICATION_SETTINGS;
@@ -4742,9 +5394,10 @@ export const db = {
   saveNotificationSettings: (settings: NotificationSettings, userId?: string): void => {
     const currentUserId = userId || getActiveUserId();
     try {
-      localStorage.setItem(`${STORAGE_KEYS.NOTIFICATION_SETTINGS}_${currentUserId}`, JSON.stringify(settings));
+      const serialized = JSON.stringify(settings);
+      writeKv(`${STORAGE_KEYS.NOTIFICATION_SETTINGS}_${currentUserId}`, serialized, currentUserId);
       if (currentUserId === 'acc_master_teacher') {
-        localStorage.setItem(STORAGE_KEYS.NOTIFICATION_SETTINGS, JSON.stringify(settings));
+        writeKv(STORAGE_KEYS.NOTIFICATION_SETTINGS, serialized, currentUserId);
       }
       notificationDomainHooks?.onNotificationSettingsChanged?.(currentUserId);
     } catch {}
@@ -4753,8 +5406,8 @@ export const db = {
   getNotificationStates: (userId?: string): Record<string, NotificationStateItem> => {
     const currentUserId = userId || getActiveUserId();
     try {
-      const raw = localStorage.getItem(`${STORAGE_KEYS.NOTIFICATION_STATES}_${currentUserId}`) ||
-                  localStorage.getItem(STORAGE_KEYS.NOTIFICATION_STATES);
+      const raw = readKv(`${STORAGE_KEYS.NOTIFICATION_STATES}_${currentUserId}`) ||
+                  readKv(STORAGE_KEYS.NOTIFICATION_STATES);
       if (raw) return JSON.parse(raw);
     } catch {}
     return {};
@@ -4765,9 +5418,10 @@ export const db = {
     try {
       const states = db.getNotificationStates(currentUserId);
       states[item.id] = { ...states[item.id], ...item };
-      localStorage.setItem(`${STORAGE_KEYS.NOTIFICATION_STATES}_${currentUserId}`, JSON.stringify(states));
+      const serialized = JSON.stringify(states);
+      writeKv(`${STORAGE_KEYS.NOTIFICATION_STATES}_${currentUserId}`, serialized, currentUserId);
       if (currentUserId === 'acc_master_teacher') {
-        localStorage.setItem(STORAGE_KEYS.NOTIFICATION_STATES, JSON.stringify(states));
+        writeKv(STORAGE_KEYS.NOTIFICATION_STATES, serialized, currentUserId);
       }
       pruneNotificationStateMaps(150);
     } catch {}
@@ -4781,9 +5435,10 @@ export const db = {
     existing.readAt = existing.isRead ? new Date().toISOString() : undefined;
     states[id] = existing;
     try {
-      localStorage.setItem(`${STORAGE_KEYS.NOTIFICATION_STATES}_${currentUserId}`, JSON.stringify(states));
+      const serialized = JSON.stringify(states);
+      writeKv(`${STORAGE_KEYS.NOTIFICATION_STATES}_${currentUserId}`, serialized, currentUserId);
       if (currentUserId === 'acc_master_teacher') {
-        localStorage.setItem(STORAGE_KEYS.NOTIFICATION_STATES, JSON.stringify(states));
+        writeKv(STORAGE_KEYS.NOTIFICATION_STATES, serialized, currentUserId);
       }
       pruneNotificationStateMaps(150);
       notificationDomainHooks?.onNotificationStateMutated?.(currentUserId);
@@ -4802,9 +5457,10 @@ export const db = {
       };
     });
     try {
-      localStorage.setItem(`${STORAGE_KEYS.NOTIFICATION_STATES}_${currentUserId}`, JSON.stringify(states));
+      const serialized = JSON.stringify(states);
+      writeKv(`${STORAGE_KEYS.NOTIFICATION_STATES}_${currentUserId}`, serialized, currentUserId);
       if (currentUserId === 'acc_master_teacher') {
-        localStorage.setItem(STORAGE_KEYS.NOTIFICATION_STATES, JSON.stringify(states));
+        writeKv(STORAGE_KEYS.NOTIFICATION_STATES, serialized, currentUserId);
       }
       pruneNotificationStateMaps(150);
       notificationDomainHooks?.onNotificationStateMutated?.(currentUserId);
@@ -4820,9 +5476,10 @@ export const db = {
       dismissedAt: new Date().toISOString(),
     };
     try {
-      localStorage.setItem(`${STORAGE_KEYS.NOTIFICATION_STATES}_${currentUserId}`, JSON.stringify(states));
+      const serialized = JSON.stringify(states);
+      writeKv(`${STORAGE_KEYS.NOTIFICATION_STATES}_${currentUserId}`, serialized, currentUserId);
       if (currentUserId === 'acc_master_teacher') {
-        localStorage.setItem(STORAGE_KEYS.NOTIFICATION_STATES, JSON.stringify(states));
+        writeKv(STORAGE_KEYS.NOTIFICATION_STATES, serialized, currentUserId);
       }
       pruneNotificationStateMaps(150);
       notificationDomainHooks?.onNotificationStateMutated?.(currentUserId);
@@ -6638,7 +7295,7 @@ export const db = {
   getLastSyncTime: (userId?: string): string | null => {
     const targetUserId = userId || getActiveUserId();
     try {
-      const rawSync = localStorage.getItem(`tm_v2_last_sync_${targetUserId}`);
+      const rawSync = readKv(`tm_v2_last_sync_${targetUserId}`);
       if (rawSync) return rawSync;
       const accounts = getList<UserAccount>(STORAGE_KEYS.ACCOUNTS, []);
       const acc = accounts.find((a) => a.id === targetUserId);
@@ -6660,10 +7317,10 @@ export const db = {
     let dataToRestore: UserAccountDataPackage | null = explicitData || null;
 
     if (!dataToRestore) {
-      // 1. Primary lookup from dedicated user backup key, with timestamp-aware fallback to legacy embedded syncedData
+      // 1. Primary lookup from dedicated user backup key or SQLite snapshot fallback
       let backupPkg: UserAccountDataPackage | null = null;
       try {
-        const raw = localStorage.getItem(`tm_v2_user_backup_${targetUserId}`);
+        const raw = readKv(`tm_v2_user_backup_${targetUserId}`);
         if (raw) backupPkg = JSON.parse(raw);
       } catch {}
 
@@ -6688,7 +7345,8 @@ export const db = {
     }
 
     try {
-      // 1. Resolve effective resetAllBefore (considering local store, durable pending resets, and cloud package)
+      return runInSqliteScope(() => {
+        // 1. Resolve effective resetAllBefore (considering local store, durable pending resets, and cloud package)
       const localReset = getResetAllBefore(targetUserId);
       const pendingReset = getPendingReset(targetUserId);
       const incomingReset = dataToRestore.resetAllBefore;
@@ -6855,6 +7513,7 @@ export const db = {
       } finally {
         suppressMutationDirtyDepth = Math.max(0, suppressMutationDirtyDepth - 1);
       }
+      });
     } catch (err) {
       console.error('Restore error:', err);
       return {
@@ -6881,67 +7540,69 @@ export const db = {
 
   importDatabaseJSON: (jsonString: string): boolean => {
     try {
-      const activeUserId = getActiveUserId();
-      const data = JSON.parse(jsonString);
-      if (Array.isArray(data.students)) {
-        const existing = getList<Student>(STORAGE_KEYS.STUDENTS, []).filter((s) => s.userId !== activeUserId);
-        const imported = data.students.map((s: Student) => ({ ...s, userId: activeUserId }));
-        saveList(STORAGE_KEYS.STUDENTS, [...imported, ...existing]);
-      }
-      if (Array.isArray(data.groups)) {
-        const existing = getList<Group>(STORAGE_KEYS.GROUPS, []).filter((g) => g.userId !== activeUserId);
-        const imported = data.groups.map((g: Group) => ({ ...g, userId: activeUserId }));
-        saveList(STORAGE_KEYS.GROUPS, [...imported, ...existing]);
-      }
-      if (Array.isArray(data.enrollments)) {
-        const existing = getList<Enrollment>(STORAGE_KEYS.ENROLLMENTS, []).filter((e) => e.userId !== activeUserId);
-        const imported = data.enrollments.map((e: Enrollment) => ({ ...e, userId: activeUserId }));
-        saveList(STORAGE_KEYS.ENROLLMENTS, [...imported, ...existing]);
-      }
-      if (Array.isArray(data.sessions)) {
-        const existing = getList<Session>(STORAGE_KEYS.SESSIONS, []).filter((s) => s.userId !== activeUserId);
-        const imported = data.sessions.map((s: Session) => ({ ...s, userId: activeUserId }));
-        saveList(STORAGE_KEYS.SESSIONS, [...imported, ...existing]);
-      }
-      if (Array.isArray(data.attendance)) {
-        const existing = getList<Attendance>(STORAGE_KEYS.ATTENDANCE, []).filter((a) => a.userId !== activeUserId);
-        const imported = data.attendance.map((a: Attendance) => ({ ...a, userId: activeUserId }));
-        saveList(STORAGE_KEYS.ATTENDANCE, [...imported, ...existing]);
-      }
-      if (Array.isArray(data.payments)) {
-        const existing = getList<Payment>(STORAGE_KEYS.PAYMENTS, []).filter((p) => p.userId !== activeUserId);
-        const imported = data.payments.map((p: Payment) => ({ ...p, userId: activeUserId }));
-        saveList(STORAGE_KEYS.PAYMENTS, [...imported, ...existing]);
-      }
-      if (Array.isArray(data.creditLogs)) {
-        const existing = getList<SessionCreditLog>(STORAGE_KEYS.CREDIT_LOGS, []).filter((l) => l.userId !== activeUserId);
-        const imported = data.creditLogs.map((l: SessionCreditLog) => ({ ...l, userId: activeUserId }));
-        saveList(STORAGE_KEYS.CREDIT_LOGS, [...imported, ...existing]);
-      }
-      if (Array.isArray(data.behaviorLogs)) {
-        const existing = getList<StudentBehaviorLog>(STORAGE_KEYS.BEHAVIOR_LOGS, []).filter((b) => b.userId !== activeUserId);
-        const imported = data.behaviorLogs.map((b: StudentBehaviorLog) => ({ ...b, userId: activeUserId }));
-        saveList(STORAGE_KEYS.BEHAVIOR_LOGS, [...imported, ...existing]);
-      }
-      if (Array.isArray(data.homeworkTests)) {
-        const existing = getList<HomeworkTest>(STORAGE_KEYS.HOMEWORK_TESTS, []).filter((t) => t.userId !== activeUserId);
-        const imported = data.homeworkTests.map((t: HomeworkTest) => ({ ...t, userId: activeUserId }));
-        saveList(STORAGE_KEYS.HOMEWORK_TESTS, [...imported, ...existing]);
-      }
-      if (Array.isArray(data.homeworkAssignments)) {
-        const existing = getList<HomeworkAssignment>(STORAGE_KEYS.HOMEWORK_ASSIGNMENTS, []).filter((a) => a.userId !== activeUserId);
-        const imported = data.homeworkAssignments.map((a: HomeworkAssignment) => ({ ...a, userId: activeUserId }));
-        saveList(STORAGE_KEYS.HOMEWORK_ASSIGNMENTS, [...imported, ...existing]);
-      }
-      if (Array.isArray(data.homeworkQuestionResults)) {
-        db.saveHomeworkQuestionResultsBatch(data.homeworkQuestionResults);
-      }
-      if (data.teacherProfile) db.saveTeacherProfile(data.teacherProfile);
-      autoSyncUserAccount(activeUserId);
-      try {
-        notificationDomainHooks?.onScheduleChanged?.(activeUserId);
-      } catch {}
-      return true;
+      return runInSqliteScope(() => {
+        const activeUserId = getActiveUserId();
+        const data = JSON.parse(jsonString);
+        if (Array.isArray(data.students)) {
+          const existing = getList<Student>(STORAGE_KEYS.STUDENTS, []).filter((s) => s.userId !== activeUserId);
+          const imported = data.students.map((s: Student) => ({ ...s, userId: activeUserId }));
+          saveList(STORAGE_KEYS.STUDENTS, [...imported, ...existing]);
+        }
+        if (Array.isArray(data.groups)) {
+          const existing = getList<Group>(STORAGE_KEYS.GROUPS, []).filter((g) => g.userId !== activeUserId);
+          const imported = data.groups.map((g: Group) => ({ ...g, userId: activeUserId }));
+          saveList(STORAGE_KEYS.GROUPS, [...imported, ...existing]);
+        }
+        if (Array.isArray(data.enrollments)) {
+          const existing = getList<Enrollment>(STORAGE_KEYS.ENROLLMENTS, []).filter((e) => e.userId !== activeUserId);
+          const imported = data.enrollments.map((e: Enrollment) => ({ ...e, userId: activeUserId }));
+          saveList(STORAGE_KEYS.ENROLLMENTS, [...imported, ...existing]);
+        }
+        if (Array.isArray(data.sessions)) {
+          const existing = getList<Session>(STORAGE_KEYS.SESSIONS, []).filter((s) => s.userId !== activeUserId);
+          const imported = data.sessions.map((s: Session) => ({ ...s, userId: activeUserId }));
+          saveList(STORAGE_KEYS.SESSIONS, [...imported, ...existing]);
+        }
+        if (Array.isArray(data.attendance)) {
+          const existing = getList<Attendance>(STORAGE_KEYS.ATTENDANCE, []).filter((a) => a.userId !== activeUserId);
+          const imported = data.attendance.map((a: Attendance) => ({ ...a, userId: activeUserId }));
+          saveList(STORAGE_KEYS.ATTENDANCE, [...imported, ...existing]);
+        }
+        if (Array.isArray(data.payments)) {
+          const existing = getList<Payment>(STORAGE_KEYS.PAYMENTS, []).filter((p) => p.userId !== activeUserId);
+          const imported = data.payments.map((p: Payment) => ({ ...p, userId: activeUserId }));
+          saveList(STORAGE_KEYS.PAYMENTS, [...imported, ...existing]);
+        }
+        if (Array.isArray(data.creditLogs)) {
+          const existing = getList<SessionCreditLog>(STORAGE_KEYS.CREDIT_LOGS, []).filter((l) => l.userId !== activeUserId);
+          const imported = data.creditLogs.map((l: SessionCreditLog) => ({ ...l, userId: activeUserId }));
+          saveList(STORAGE_KEYS.CREDIT_LOGS, [...imported, ...existing]);
+        }
+        if (Array.isArray(data.behaviorLogs)) {
+          const existing = getList<StudentBehaviorLog>(STORAGE_KEYS.BEHAVIOR_LOGS, []).filter((b) => b.userId !== activeUserId);
+          const imported = data.behaviorLogs.map((b: StudentBehaviorLog) => ({ ...b, userId: activeUserId }));
+          saveList(STORAGE_KEYS.BEHAVIOR_LOGS, [...imported, ...existing]);
+        }
+        if (Array.isArray(data.homeworkTests)) {
+          const existing = getList<HomeworkTest>(STORAGE_KEYS.HOMEWORK_TESTS, []).filter((t) => t.userId !== activeUserId);
+          const imported = data.homeworkTests.map((t: HomeworkTest) => ({ ...t, userId: activeUserId }));
+          saveList(STORAGE_KEYS.HOMEWORK_TESTS, [...imported, ...existing]);
+        }
+        if (Array.isArray(data.homeworkAssignments)) {
+          const existing = getList<HomeworkAssignment>(STORAGE_KEYS.HOMEWORK_ASSIGNMENTS, []).filter((a) => a.userId !== activeUserId);
+          const imported = data.homeworkAssignments.map((a: HomeworkAssignment) => ({ ...a, userId: activeUserId }));
+          saveList(STORAGE_KEYS.HOMEWORK_ASSIGNMENTS, [...imported, ...existing]);
+        }
+        if (Array.isArray(data.homeworkQuestionResults)) {
+          db.saveHomeworkQuestionResultsBatch(data.homeworkQuestionResults);
+        }
+        if (data.teacherProfile) db.saveTeacherProfile(data.teacherProfile);
+        recordMutationAndScheduleSync(activeUserId, 'json_import');
+        try {
+          notificationDomainHooks?.onScheduleChanged?.(activeUserId);
+        } catch {}
+        return true;
+      });
     } catch (err) {
       console.error('Import error:', err);
       return false;
@@ -6979,19 +7640,19 @@ export const db = {
 
   getCurrentSession: (): UserAccount | null => {
     try {
-      const raw = localStorage.getItem(STORAGE_KEYS.CURRENT_SESSION);
+      const raw = readKv(STORAGE_KEYS.CURRENT_SESSION);
       if (!raw) return null;
       const parsed = JSON.parse(raw) as UserAccount;
       const hadLegacyPlaintext = parsed && parsed.password !== undefined;
       const user = sanitizeStoredAccount(parsed);
       if (user && !user.authToken) {
-        const storedToken = localStorage.getItem(`tm_v2_auth_token_${user.id}`);
+        const storedToken = readKv(`tm_v2_auth_token_${user.id}`);
         if (storedToken && storedToken.trim()) {
           user.authToken = storedToken.trim();
         }
       }
       if (user && !user.refreshToken) {
-        const storedRefresh = localStorage.getItem(`tm_v2_refresh_token_${user.id}`);
+        const storedRefresh = readKv(`tm_v2_refresh_token_${user.id}`);
         if (storedRefresh && storedRefresh.trim()) {
           user.refreshToken = storedRefresh.trim();
         }
@@ -6999,7 +7660,7 @@ export const db = {
       if (hadLegacyPlaintext) {
         try {
           const { syncedData: _drop, ...light } = user;
-          localStorage.setItem(STORAGE_KEYS.CURRENT_SESSION, JSON.stringify(light));
+          writeKv(STORAGE_KEYS.CURRENT_SESSION, JSON.stringify(light), user.id);
         } catch {}
       }
       return user;
@@ -7014,7 +7675,8 @@ export const db = {
       activeUserIdMemo = 'acc_master_teacher';
       dbDomainRevision++;
       clearDerivedFinancialCaches();
-      localStorage.removeItem(STORAGE_KEYS.CURRENT_SESSION);
+      removeKv(STORAGE_KEYS.CURRENT_SESSION);
+      clearNativeCredentialsHelper().catch(() => {});
       try {
         notificationDomainHooks?.onUserSessionChanged?.({
           prevUserId,
@@ -7028,21 +7690,27 @@ export const db = {
       dbDomainRevision++;
       clearDerivedFinancialCaches();
       if (!cleanUser.authToken) {
-        const storedToken = localStorage.getItem(`tm_v2_auth_token_${cleanUser.id}`);
+        const storedToken = readKv(`tm_v2_auth_token_${cleanUser.id}`);
         if (storedToken && storedToken.trim()) {
           cleanUser.authToken = storedToken.trim();
         }
       }
       if (cleanUser.authToken && cleanUser.authToken.trim()) {
         try {
-          localStorage.setItem(`tm_v2_auth_token_${cleanUser.id}`, cleanUser.authToken.trim());
+          writeKv(`tm_v2_auth_token_${cleanUser.id}`, cleanUser.authToken.trim(), cleanUser.id);
         } catch {}
       }
       if (cleanUser.refreshToken && cleanUser.refreshToken.trim()) {
         setRefreshTokenForUser(cleanUser.id, cleanUser.refreshToken);
       }
       const { syncedData: _omitSyncedData, ...lightweightUser } = cleanUser;
-      localStorage.setItem(STORAGE_KEYS.CURRENT_SESSION, JSON.stringify(lightweightUser));
+      writeKv(STORAGE_KEYS.CURRENT_SESSION, JSON.stringify(lightweightUser), cleanUser.id);
+      syncNativeCredentialsHelper({
+        userId: cleanUser.id,
+        authToken: cleanUser.authToken,
+        refreshToken: cleanUser.refreshToken,
+        authExpired: false,
+      }).catch(() => {});
       if (prevUserId !== activeUserIdMemo) {
         try {
           notificationDomainHooks?.onUserSessionChanged?.({
@@ -7115,7 +7783,7 @@ export const db = {
 
         // Cache locally
         if (token) {
-          localStorage.setItem(`tm_v2_auth_token_${serverUser.id}`, token);
+          writeKv(`tm_v2_auth_token_${serverUser.id}`, token, serverUser.id);
         }
         if (refreshToken) {
           setRefreshTokenForUser(serverUser.id, refreshToken);
@@ -7155,6 +7823,7 @@ export const db = {
           updatedAt: new Date().toISOString(),
         });
         autoSyncUserAccount(newAccount.id);
+        await flushPendingSqliteWrites();
         return { success: true, user: newAccount };
       } else {
         return {
@@ -7251,7 +7920,7 @@ export const db = {
         // Cache tokens locally
         if (token) {
           try {
-            localStorage.setItem(`tm_v2_auth_token_${serverUser.id}`, token);
+            writeKv(`tm_v2_auth_token_${serverUser.id}`, token, serverUser.id);
             diag.tokenSaved = true;
           } catch {
             diag.tokenSaved = false;
@@ -7328,6 +7997,9 @@ export const db = {
               diag.paymentsReceived = cloudPkg.payments?.length || 0;
 
               const restoreRes = db.restoreAccountData(serverUser.id, cloudPkg);
+              if (isSqliteBooted() && typeof (cloudPkg as any).serverSeq === 'number') {
+                setUserServerSeq(serverUser.id, (cloudPkg as any).serverSeq);
+              }
               diag.restoreSuccess = restoreRes.success;
               diag.restoreMessage = restoreRes.message;
               console.log('[Auth -> Restore] 10. Restore Counts locally:', restoreRes.count, 'Success:', restoreRes.success);
@@ -7353,9 +8025,17 @@ export const db = {
           lastError: null,
           lastHttpStatus: 200,
         });
+        await syncNativeCredentialsHelper({
+          userId: serverUser.id,
+          authToken: token,
+          refreshToken,
+          authExpired: false,
+        }).catch(() => {});
 
         autoSyncUserAccount(serverUser.id);
-        if (prevQueue.localMutationSeq > prevQueue.lastSyncedMutationSeq && token) {
+        await flushPendingSqliteWrites();
+        const hasUnsyncedOutbox = isSqliteBooted() && getMemoryOutboxOps(serverUser.id).length > 0;
+        if ((prevQueue.localMutationSeq > prevQueue.lastSyncedMutationSeq || hasUnsyncedOutbox) && token) {
           performFullSync(serverUser.id, false).catch(() => {});
         } else {
           saveAutoSyncConfig({ status: 'idle', lastErrorCode: undefined }, serverUser.id);
@@ -7489,80 +8169,92 @@ export const db = {
 
     console.log(`[Storage] clearUserData triggered for ${targetUserId} with reset timestamp ${now}`);
 
-    // 1. Set the resetAllBefore timestamp for the user (MUST be preserved across all local and cloud ops)
-    setResetAllBefore(now, targetUserId);
+    const localPkg = await runInSqliteScopeAsync(() => {
+      // 1. Set the resetAllBefore timestamp for the user (MUST be preserved across all local and cloud ops)
+      setResetAllBefore(now, targetUserId);
 
-    // 2. Persist durable PendingResetRecord BEFORE starting any network operation
-    const pendingRecord: PendingResetRecord = {
-      userId: targetUserId,
-      resetAllBefore: now,
-      timestamp: now,
-      attempts: 0,
-    };
-    setPendingReset(pendingRecord);
+      // 2. Persist durable PendingResetRecord BEFORE starting any network operation
+      const pendingRecord: PendingResetRecord = {
+        userId: targetUserId,
+        resetAllBefore: now,
+        timestamp: now,
+        attempts: 0,
+      };
+      setPendingReset(pendingRecord);
 
-    // 3. Clear ONLY the domain user-data collections for this user immediately
-    // Preserving: RESET_ALL_BEFORE, CURRENT_SESSION, ACCOUNTS, auth tokens, AUTO_SYNC_CONFIG, TEACHER_PROFILE
-    const filterUser = <T extends { userId?: string }>(key: string) => {
-      const list = getList<T>(key, []);
-      const remaining = list.filter((item) => (item.userId ? item.userId !== targetUserId : targetUserId !== 'acc_master_teacher'));
-      saveList(key, remaining);
-    };
+      // 3. Clear ONLY the domain user-data collections for this user immediately
+      const filterUser = <T extends { userId?: string }>(key: string) => {
+        const list = getList<T>(key, []);
+        const remaining = list.filter((item) => (item.userId ? item.userId !== targetUserId : targetUserId !== 'acc_master_teacher'));
+        saveList(key, remaining);
+      };
 
-    filterUser(STORAGE_KEYS.STUDENTS);
-    filterUser(STORAGE_KEYS.GROUPS);
-    filterUser(STORAGE_KEYS.ENROLLMENTS);
-    filterUser(STORAGE_KEYS.SESSIONS);
-    filterUser(STORAGE_KEYS.ATTENDANCE);
-    filterUser(STORAGE_KEYS.PAYMENTS);
-    filterUser(STORAGE_KEYS.CREDIT_LOGS);
-    filterUser(STORAGE_KEYS.HOMEWORK_TESTS);
-    filterUser(STORAGE_KEYS.HOMEWORK_ASSIGNMENTS);
-    saveList(STORAGE_KEYS.HOMEWORK_QUESTION_RESULTS, []);
+      suppressMutationDirtyDepth++;
+      try {
+        filterUser(STORAGE_KEYS.STUDENTS);
+        filterUser(STORAGE_KEYS.GROUPS);
+        filterUser(STORAGE_KEYS.ENROLLMENTS);
+        filterUser(STORAGE_KEYS.SESSIONS);
+        filterUser(STORAGE_KEYS.ATTENDANCE);
+        filterUser(STORAGE_KEYS.PAYMENTS);
+        filterUser(STORAGE_KEYS.CREDIT_LOGS);
+        filterUser(STORAGE_KEYS.BEHAVIOR_LOGS);
+        filterUser(STORAGE_KEYS.HOMEWORK_TESTS);
+        filterUser(STORAGE_KEYS.HOMEWORK_ASSIGNMENTS);
+        saveList(STORAGE_KEYS.HOMEWORK_QUESTION_RESULTS, []);
 
-    // 4. Clear local tombstones for this user since resetAllBefore clears all prior history
-    saveDeletionTombstones([], targetUserId);
-
-    // 5. Clear backup, sync queue dirty state, and IndexedDB mirror
-    lastSyncedAccountSnapshot.delete(targetUserId);
-    syncDirtyCounter++;
-    try {
-      localStorage.removeItem(`tm_v2_user_backup_${targetUserId}`);
-      localStorage.removeItem(`tm_v2_last_sync_${targetUserId}`);
-    } catch {}
-    const qCur = getSyncQueueState(targetUserId);
-    saveSyncQueueState({
-      ...qCur,
-      localMutationSeq: 0,
-      lastSyncedMutationSeq: 0,
-      dirtySince: null,
-      consecutiveFailures: 0,
-      nextRetryAt: null,
-      lastError: null,
-      inFlightStartedAt: null,
-    });
-    idbDeleteUserPackage(targetUserId).catch(() => {});
-
-    try {
-      notificationDomainHooks?.onDataCleared?.(targetUserId);
-    } catch {}
-
-    const accounts = getList<UserAccount>(STORAGE_KEYS.ACCOUNTS, []);
-    const updatedAccounts = accounts.map((acc) => {
-      if (acc.id === targetUserId) {
-        return {
-          ...acc,
-          resetAllBefore: now,
-          pendingReset: pendingRecord,
-          syncedData: undefined,
-        };
+        // 4. Clear local tombstones & pending outbox ops for this user
+        saveDeletionTombstones([], targetUserId);
+      } finally {
+        suppressMutationDirtyDepth = Math.max(0, suppressMutationDirtyDepth - 1);
       }
-      return acc;
-    });
-    db.saveAccounts(updatedAccounts);
 
-    // 6. Build data package containing resetAllBefore marker and empty arrays
-    const localPkg = autoSyncUserAccount(targetUserId);
+      if (isSqliteBooted()) {
+        clearMemoryOutboxForUser(targetUserId);
+        stagedSqliteCommands.push({ kind: 'clearUserOutbox', userId: targetUserId });
+        setUserServerSeq(targetUserId, 0);
+      }
+
+      // 5. Clear backup, sync queue dirty state, and IndexedDB mirror
+      lastSyncedAccountSnapshot.delete(targetUserId);
+      syncDirtyCounter++;
+      removeKv(`tm_v2_user_backup_${targetUserId}`);
+      removeKv(`tm_v2_last_sync_${targetUserId}`);
+
+      const qCur = getSyncQueueState(targetUserId);
+      saveSyncQueueState({
+        ...qCur,
+        localMutationSeq: 0,
+        lastSyncedMutationSeq: 0,
+        dirtySince: null,
+        consecutiveFailures: 0,
+        nextRetryAt: null,
+        lastError: null,
+        inFlightStartedAt: null,
+      });
+      idbDeleteUserPackage(targetUserId).catch(() => {});
+
+      try {
+        notificationDomainHooks?.onDataCleared?.(targetUserId);
+      } catch {}
+
+      const accounts = getList<UserAccount>(STORAGE_KEYS.ACCOUNTS, []);
+      const updatedAccounts = accounts.map((acc) => {
+        if (acc.id === targetUserId) {
+          return {
+            ...acc,
+            resetAllBefore: now,
+            pendingReset: pendingRecord,
+            syncedData: undefined,
+          };
+        }
+        return acc;
+      });
+      db.saveAccounts(updatedAccounts);
+
+      // 6. Build data package containing resetAllBefore marker and empty arrays
+      return autoSyncUserAccount(targetUserId);
+    });
 
     // 7. Transmit the reset marker directly to cloud backend with explicit server acknowledgment
     try {
@@ -7629,7 +8321,224 @@ export const db = {
     return processPendingResets(targetUserId);
   },
 
-  // Auto-Sync Scheduling Helpers
+  // Auto-Sync Scheduling & SQLite Durability Helpers
+  initLocalDatabase,
+
+  flushPendingWrites: async (): Promise<void> => {
+    await flushPendingSqliteWrites();
+  },
+
+  getOutboxSummary: (userId?: string): SyncOutboxSummary => {
+    const targetUserId = userId || getActiveUserId();
+    return getOutboxSummaryForUser(targetUserId, getSyncQueueState(targetUserId));
+  },
+
+  getOutboxOps: (userId?: string): SyncOutboxOp[] => {
+    const targetUserId = userId || getActiveUserId();
+    return getMemoryOutboxOps(targetUserId);
+  },
+
+  getSqliteStats: async (): Promise<Record<string, number>> => {
+    return getSqliteIntegrityStats();
+  },
+
+  runBatchAsync: async <T>(fn: () => T): Promise<T> => {
+    return runInSqliteScopeAsync(fn);
+  },
+
+  // Durable Async Mutation APIs (resolve only AFTER SQLite WAL/IndexedDB COMMIT finishes)
+  saveStudentAsync: async (student: Student): Promise<void> => {
+    await runInSqliteScopeAsync(() => db.saveStudent(student));
+  },
+
+  archiveStudentAsync: async (id: string, reason?: string): Promise<void> => {
+    await runInSqliteScopeAsync(() => db.archiveStudent(id, reason));
+  },
+
+  restoreStudentAsync: async (id: string): Promise<Student | undefined> => {
+    return runInSqliteScopeAsync(() => db.restoreStudent(id));
+  },
+
+  deleteStudentAsync: async (id: string, options?: { permanent?: boolean; reason?: string }): Promise<void> => {
+    await runInSqliteScopeAsync(() => db.deleteStudent(id, options));
+  },
+
+  deleteStudentPermanentlyAsync: async (id: string): Promise<void> => {
+    await runInSqliteScopeAsync(() => db.deleteStudentPermanently(id));
+  },
+
+  saveBehaviorLogAsync: async (log: StudentBehaviorLog): Promise<StudentBehaviorLog> => {
+    return runInSqliteScopeAsync(() => db.saveBehaviorLog(log));
+  },
+
+  saveNotificationSettingsAsync: async (settings: NotificationSettings, userId?: string): Promise<void> => {
+    await runInSqliteScopeAsync(() => db.saveNotificationSettings(settings, userId));
+  },
+
+  saveGroupAsync: async (group: Group): Promise<void> => {
+    await runInSqliteScopeAsync(() => db.saveGroup(group));
+  },
+
+  deleteGroupAsync: async (id: string): Promise<void> => {
+    await runInSqliteScopeAsync(() => db.deleteGroup(id));
+  },
+
+  createPrivateLessonServiceAsync: async (
+    studentId: string,
+    options: {
+      subject: string;
+      gradeLevel?: string;
+      sessionPrice: number;
+      hourlyRate?: number;
+      billingType?: BillingType;
+      billingMode?: BillingMode;
+      packageSessionsCount?: number;
+      packagePrice?: number;
+      scheduleDays?: string[];
+      scheduleTime?: string;
+      scheduleTimes?: Record<string, string | string[]>;
+      roomOrLocation?: string;
+      notes?: string;
+      startDate?: string;
+      endDate?: string;
+      vacationPeriods?: VacationPeriod[];
+      joinedAt?: string;
+    }
+  ): Promise<{ group?: Group; enrollment: Enrollment }> => {
+    return runInSqliteScopeAsync(() => db.createPrivateLessonService(studentId, options));
+  },
+
+  enrollStudentAsync: async (
+    studentId: string,
+    groupId: string,
+    options?: Partial<Omit<Enrollment, 'id' | 'studentId' | 'groupId'>> | number,
+    legacyBillingType?: any
+  ): Promise<Enrollment> => {
+    return runInSqliteScopeAsync(() => db.enrollStudent(studentId, groupId, options, legacyBillingType));
+  },
+
+  removeEnrollmentAsync: async (enrollmentId: string): Promise<void> => {
+    await runInSqliteScopeAsync(() => db.removeEnrollment(enrollmentId));
+  },
+
+  updateEnrollmentAsync: async (enrollment: Enrollment): Promise<void> => {
+    await runInSqliteScopeAsync(() => db.updateEnrollment(enrollment));
+  },
+
+  updateEnrollmentBillingAsync: async (
+    enrollmentId: string,
+    updates: {
+      billingType?: BillingType;
+      billingMode?: BillingMode;
+      customPrice?: number;
+      hourlyRate?: number;
+      baseSessionsPerMonth?: number;
+      extraSessionPrice?: number;
+      packageSessionsCount?: number;
+      packagePrice?: number;
+      startDate?: string;
+      endDate?: string;
+      vacationPeriods?: VacationPeriod[];
+    }
+  ): Promise<Enrollment | undefined> => {
+    return runInSqliteScopeAsync(() => db.updateEnrollmentBilling(enrollmentId, updates));
+  },
+
+  saveSessionAsync: async (session: Session): Promise<void> => {
+    await runInSqliteScopeAsync(() => db.saveSession(session));
+  },
+
+  deleteSessionAsync: async (id: string): Promise<void> => {
+    await runInSqliteScopeAsync(() => db.deleteSession(id));
+  },
+
+  saveAttendanceBatchAsync: async (sessionId: string, records: Attendance[]): Promise<void> => {
+    await runInSqliteScopeAsync(() => db.saveAttendanceBatch(sessionId, records));
+  },
+
+  commitAttendanceAndSessionAsync: async (
+    session: Session,
+    records: Attendance[]
+  ): Promise<void> => {
+    await runInSqliteScopeAsync(() => {
+      db.saveSession(session);
+      db.saveAttendanceBatch(session.id, records);
+    });
+  },
+
+  recordPrivateSessionsForStudentAsync: async (
+    params: {
+      studentId: string;
+      enrollmentId: string;
+      groupId: string;
+      date: string;
+      startTime: string;
+      sessionCount?: number;
+      sessionUnits?: number;
+      pricePerStudent?: number;
+      hours?: number;
+      hourlyRate?: number;
+      title?: string;
+      notes?: string;
+      attendanceStatus?: AttendanceStatus | 'cancelled';
+      isCharged?: boolean;
+      absenceReason?: string;
+      sessionStatus?: 'completed' | 'cancelled' | 'scheduled';
+      behaviorRating?: BehaviorRating;
+      homeworkRating?: HomeworkRating;
+    }
+  ): Promise<Session[]> => {
+    return runInSqliteScopeAsync(() => db.recordPrivateSessionsForStudent(params));
+  },
+
+  recordBulkSessionsForStudentsAsync: async (
+    params: BulkCreateSessionsParams
+  ): Promise<BulkCreateSessionsResult> => {
+    return runInSqliteScopeAsync(() => db.recordBulkSessionsForStudents(params));
+  },
+
+  recordPaymentAsync: async (paymentData: Omit<Payment, 'id' | 'createdAt'>): Promise<Payment> => {
+    return runInSqliteScopeAsync(() => db.recordPayment(paymentData));
+  },
+
+  savePaymentAsync: async (payment: Payment): Promise<void> => {
+    await runInSqliteScopeAsync(() => db.savePayment(payment));
+  },
+
+  deletePaymentAsync: async (id: string): Promise<void> => {
+    await runInSqliteScopeAsync(() => db.deletePayment(id));
+  },
+
+  saveTeacherProfileAsync: async (profile: TeacherProfile, userId?: string): Promise<void> => {
+    await runInSqliteScopeAsync(() => db.saveTeacherProfile(profile, userId));
+  },
+
+  restoreAccountDataAsync: async (
+    userId?: string,
+    explicitData?: UserAccountDataPackage
+  ): Promise<{
+    success: boolean;
+    message: string;
+    count?: { students: number; groups: number; sessions: number; payments: number };
+  }> => {
+    return runInSqliteScopeAsync(() => db.restoreAccountData(userId, explicitData));
+  },
+
+  importDatabaseJSONAsync: async (jsonString: string): Promise<boolean> => {
+    return runInSqliteScopeAsync(() => db.importDatabaseJSON(jsonString));
+  },
+
+  importAccountBackupAsync: async (
+    jsonString: string,
+    userId?: string
+  ): Promise<{
+    success: boolean;
+    message: string;
+    count?: { students: number; groups: number; sessions: number; payments: number };
+  }> => {
+    return runInSqliteScopeAsync(() => db.importAccountBackup(jsonString, userId));
+  },
+
   getAutoSyncConfig: (userId?: string): AutoSyncConfig => {
     return getAutoSyncConfig(userId);
   },
@@ -7657,8 +8566,12 @@ export const db = {
     return formatNextSyncTimeArabic(isoString, frequency);
   },
 
-  formatSyncStatusArabic: (status: AutoSyncStatus, isOnline?: boolean) => {
-    return formatSyncStatusArabic(status, isOnline);
+  formatSyncStatusArabic: (
+    status: AutoSyncStatus,
+    isOnline?: boolean,
+    statusReason?: NetworkStatusReason
+  ) => {
+    return formatSyncStatusArabic(status, isOnline, statusReason);
   },
 
   subscribeToSyncUpdates: (listener: () => void): (() => void) => {

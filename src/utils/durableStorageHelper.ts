@@ -366,14 +366,33 @@ export function createDefaultSyncQueueState(userId: string): PersistentSyncQueue
   };
 }
 
+interface DurableKvBridge {
+  get(key: string): string | null;
+  set(key: string, value: string, userId?: string): void;
+}
+
+let externalDurableKvBridge: DurableKvBridge | null = null;
+
+export function setDurableKvBridge(bridge: DurableKvBridge | null): void {
+  externalDurableKvBridge = bridge;
+}
+
 export function getSyncQueueState(userId: string): PersistentSyncQueueState {
   const uid = userId || 'acc_master_teacher';
-  if (typeof localStorage === 'undefined') {
-    return createDefaultSyncQueueState(uid);
+  const key = getSyncQueueKey(uid);
+  let raw: string | null = null;
+  if (externalDurableKvBridge) {
+    try {
+      raw = externalDurableKvBridge.get(key);
+    } catch {}
   }
-  try {
-    const raw = localStorage.getItem(getSyncQueueKey(uid));
-    if (raw) {
+  if (!raw && typeof localStorage !== 'undefined') {
+    try {
+      raw = localStorage.getItem(key);
+    } catch {}
+  }
+  if (raw) {
+    try {
       const parsed = JSON.parse(raw);
       if (parsed && typeof parsed === 'object') {
         return {
@@ -386,8 +405,8 @@ export function getSyncQueueState(userId: string): PersistentSyncQueueState {
           authExpired: Boolean(parsed.authExpired),
         };
       }
-    }
-  } catch {}
+    } catch {}
+  }
   return createDefaultSyncQueueState(uid);
 }
 
@@ -396,9 +415,13 @@ export function saveSyncQueueState(state: PersistentSyncQueueState): PersistentS
     ...state,
     updatedAt: new Date().toISOString(),
   };
-  if (typeof localStorage !== 'undefined') {
-    const key = getSyncQueueKey(normalized.userId);
-    const json = JSON.stringify(normalized);
+  const key = getSyncQueueKey(normalized.userId);
+  const json = JSON.stringify(normalized);
+  if (externalDurableKvBridge) {
+    try {
+      externalDurableKvBridge.set(key, json, normalized.userId);
+    } catch {}
+  } else if (typeof localStorage !== 'undefined') {
     try {
       localStorage.setItem(key, json);
     } catch (err) {

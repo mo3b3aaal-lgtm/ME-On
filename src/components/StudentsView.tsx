@@ -391,9 +391,9 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
   ]);
 
   // Handle restoring an archived student
-  const handleRestore = (student: Student, e: React.MouseEvent) => {
+  const handleRestore = async (student: Student, e: React.MouseEvent) => {
     e.stopPropagation();
-    db.restoreStudent(student.id);
+    await db.restoreStudentAsync(student.id);
     showToast(
       isEn
         ? `Student "${student.name}" restored successfully`

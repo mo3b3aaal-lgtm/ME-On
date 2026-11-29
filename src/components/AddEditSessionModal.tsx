@@ -66,6 +66,7 @@ export const AddEditSessionModal: React.FC<AddEditSessionModalProps> = ({
   const [isExtraSession, setIsExtraSession] = useState<boolean>(isExtraSessionDefault);
   const [notes, setNotes] = useState('');
   const [saveError, setSaveError] = useState<string | null>(null);
+  const [isSaving, setIsSaving] = useState(false);
 
   const enrollments = useMemo(() => (isOpen ? db.getEnrollments() : []), [isOpen]);
 
@@ -227,8 +228,9 @@ export const AddEditSessionModal: React.FC<AddEditSessionModalProps> = ({
     }
   };
 
-  const handleSubmit = (e?: React.FormEvent) => {
+  const handleSubmit = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
+    if (isSaving) return;
     if (sessionType === 'group' && !groupId) return;
     if (sessionType === 'private' && !selectedStudentId) return;
     if (!date) return;
@@ -288,8 +290,9 @@ export const AddEditSessionModal: React.FC<AddEditSessionModalProps> = ({
     };
 
     setSaveError(null);
+    setIsSaving(true);
     try {
-      db.saveSession(savedSession);
+      await db.saveSessionAsync(savedSession);
       triggerSuccessHaptic();
       onSaveComplete(savedSession);
       onClose();
@@ -301,6 +304,8 @@ export const AddEditSessionModal: React.FC<AddEditSessionModalProps> = ({
             ? 'Failed to save session to device storage. Please free space and retry.'
             : 'تعذر حفظ الحصة في ذاكرة الجهاز. يرجى تفريغ مساحة تخزين والمحاولة مرة أخرى.')
       );
+    } finally {
+      setIsSaving(false);
     }
   };
 
@@ -348,8 +353,9 @@ export const AddEditSessionModal: React.FC<AddEditSessionModalProps> = ({
           <button
             type="submit"
             form="add-session-form"
+            disabled={isSaving}
             onClick={() => triggerLightHaptic()}
-            className="btn-orange flex-1 cursor-pointer"
+            className="btn-orange flex-1 cursor-pointer disabled:opacity-60 disabled:cursor-wait"
           >
             <AppIcon name="check" size={16} weight="bold" />
             <span>

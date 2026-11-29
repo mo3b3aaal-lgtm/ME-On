@@ -87,11 +87,13 @@ export const AddPaymentModal: React.FC<AddPaymentModalProps> = ({
 
   // Reset transient confirmation states when modal opens
   const [saveError, setSaveError] = useState<string | null>(null);
+  const [isSaving, setIsSaving] = useState(false);
 
   useEffect(() => {
     if (isOpen) {
       setSavedPayment(null);
       setSaveError(null);
+      setIsSaving(false);
       setCopiedReceipt(false);
       setShowReceiptPreview(false);
     }
@@ -324,17 +326,18 @@ export const AddPaymentModal: React.FC<AddPaymentModalProps> = ({
     }
   };
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!studentId || !activeEnrollment || customAmountInput <= 0) return;
+    if (!studentId || !activeEnrollment || customAmountInput <= 0 || isSaving) return;
 
     setSaveError(null);
+    setIsSaving(true);
     let finalSessionsPurchased = 0;
     if (paymentType === 'single_session') finalSessionsPurchased = 1;
     if (paymentType === 'session_count') finalSessionsPurchased = sessionCount;
 
     try {
-      const createdPayment = db.recordPayment({
+      const createdPayment = await db.recordPaymentAsync({
         studentId,
         enrollmentId: activeEnrollment.id,
         groupId: activeEnrollment.groupId,
@@ -362,6 +365,8 @@ export const AddPaymentModal: React.FC<AddPaymentModalProps> = ({
             ? 'Failed to save payment to device storage. Please free space and retry.'
             : 'تعذر حفظ الدفعة في ذاكرة الجهاز. يرجى تفريغ مساحة تخزين والمحاولة مرة أخرى.')
       );
+    } finally {
+      setIsSaving(false);
     }
   };
 
@@ -438,8 +443,8 @@ export const AddPaymentModal: React.FC<AddPaymentModalProps> = ({
               type="submit"
               form="add-payment-form"
               onClick={() => triggerLightHaptic()}
-              disabled={!studentId || !activeEnrollment || customAmountInput <= 0}
-              className="btn-orange flex-1 min-h-[44px] whitespace-nowrap cursor-pointer"
+              disabled={isSaving || !studentId || !activeEnrollment || customAmountInput <= 0}
+              className="btn-orange flex-1 min-h-[44px] whitespace-nowrap cursor-pointer disabled:opacity-60 disabled:cursor-wait"
             >
               <AppIcon name="check" size={16} weight="regular" />
               <span>{isEn ? 'Confirm Payment' : 'تأكيد تسجيل الدفعة'}</span>

@@ -210,13 +210,13 @@ export const StudentProfileModal: React.FC<StudentProfileModalProps> = ({
     };
   }, [isOpen, student?.id, student?.notes]);
 
-  const handleSaveNotes = () => {
+  const handleSaveNotes = async () => {
     if (!student) return;
     const updated = {
       ...student,
       notes: notesText.trim(),
     };
-    db.saveStudent(updated);
+    await db.saveStudentAsync(updated);
     setIsNotesSaved(true);
     if (notesSavedTimerRef.current !== null) {
       clearTimeout(notesSavedTimerRef.current);
@@ -708,7 +708,7 @@ export const StudentProfileModal: React.FC<StudentProfileModalProps> = ({
     setEditPeriodError(null);
   };
 
-  const handleSaveEnrollmentBilling = (enrId: string) => {
+  const handleSaveEnrollmentBilling = async (enrId: string) => {
     const validation = validateEnrollmentPeriod(editPeriodValue, language);
     if (!validation.valid) {
       setEditPeriodError(validation.errors[0]);
@@ -719,7 +719,7 @@ export const StudentProfileModal: React.FC<StudentProfileModalProps> = ({
     const cleanPeriod = sanitizePeriodForPersistence(editPeriodValue);
     const isHourly = editBillingMode === 'hourly';
     const isPkg = editBillingMode === 'package';
-    db.updateEnrollmentBilling(enrId, {
+    await db.updateEnrollmentBillingAsync(enrId, {
       billingMode: editBillingMode,
       billingType: editBillingMode as any,
       customPrice: isHourly ? editHourlyRate : isPkg ? editPackagePrice : editCustomPrice,
@@ -786,7 +786,7 @@ export const StudentProfileModal: React.FC<StudentProfileModalProps> = ({
     return null;
   };
 
-  const handleToggleSessionPaymentOverride = (sessionId: string) => {
+  const handleToggleSessionPaymentOverride = async (sessionId: string) => {
     const existingAtt = attendanceList.find((a) => a.sessionId === sessionId);
     const session = allSessions.find((s) => s.id === sessionId);
     const enr = grandFinancials.enrollmentsSummary.find(
@@ -814,39 +814,39 @@ export const StudentProfileModal: React.FC<StudentProfileModalProps> = ({
       recordedAt: existingAtt?.recordedAt || new Date().toISOString(),
       updatedAt: new Date().toISOString(),
     };
-    db.saveAttendanceBatch(sessionId, [rec]);
+    await db.saveAttendanceBatchAsync(sessionId, [rec]);
     setProfileDataVersion((v) => v + 1);
     onDataChanged();
   };
 
-  const handleRemoveEnrollment = (enrollmentId: string, groupName: string) => {
+  const handleRemoveEnrollment = async (enrollmentId: string, groupName: string) => {
     if (confirm(isEn ? `Are you sure you want to unenroll student from ${groupName}?` : `هل أنت متأكد من إلغاء قيد الطالب من ${groupName}؟`)) {
-      db.removeEnrollment(enrollmentId);
+      await db.removeEnrollmentAsync(enrollmentId);
       setProfileDataVersion((v) => v + 1);
       onDataChanged();
     }
   };
 
-  const handleConfirmArchive = (targetStudent: Student) => {
-    db.archiveStudent(targetStudent.id);
+  const handleConfirmArchive = async (targetStudent: Student) => {
+    await db.archiveStudentAsync(targetStudent.id);
     onDataChanged();
     onClose();
   };
 
-  const handleConfirmPermanentDelete = (targetStudent: Student) => {
-    db.deleteStudentPermanently(targetStudent.id);
+  const handleConfirmPermanentDelete = async (targetStudent: Student) => {
+    await db.deleteStudentPermanentlyAsync(targetStudent.id);
     onDataChanged();
     onClose();
   };
 
-  const handleRestoreStudent = () => {
+  const handleRestoreStudent = async () => {
     if (!student) return;
-    db.restoreStudent(student.id);
+    await db.restoreStudentAsync(student.id);
     onDataChanged();
     onClose();
   };
 
-  const handleConfirmPrivateIntakeInProfile = (result: PrivateClassIntakeResult) => {
+  const handleConfirmPrivateIntakeInProfile = async (result: PrivateClassIntakeResult) => {
     if (!selectedPrivateIntakeSession || !student) return;
     const { session } = selectedPrivateIntakeSession;
     const enrollment = enrollments.find(
@@ -875,17 +875,19 @@ export const StudentProfileModal: React.FC<StudentProfileModalProps> = ({
       recordedAt: existingAtt?.recordedAt || new Date().toISOString(),
     };
 
-    db.saveSession({
-      ...session,
-      status: 'completed',
-      sessionUnits: result.sessionUnits,
-      hours: result.hours,
-      pricePerStudent: result.pricePerStudent,
-      isIncomplete: false,
-      notes: result.notes !== undefined ? result.notes : session.notes,
-      updatedAt: new Date().toISOString(),
-    });
-    db.saveAttendanceBatch(session.id, [record]);
+    await db.commitAttendanceAndSessionAsync(
+      {
+        ...session,
+        status: 'completed',
+        sessionUnits: result.sessionUnits,
+        hours: result.hours,
+        pricePerStudent: result.pricePerStudent,
+        isIncomplete: false,
+        notes: result.notes !== undefined ? result.notes : session.notes,
+        updatedAt: new Date().toISOString(),
+      },
+      [record]
+    );
 
     setSelectedPrivateIntakeSession(null);
     setProfileDataVersion((v) => v + 1);

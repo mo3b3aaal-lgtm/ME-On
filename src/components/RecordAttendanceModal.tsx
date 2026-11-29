@@ -549,6 +549,7 @@ export const RecordAttendanceModal: React.FC<RecordAttendanceModalProps> = ({
   const [batchCustomReason, setBatchCustomReason] = useState<string>('');
 
   // Subtle success & error feedback state
+  const [isSaving, setIsSaving] = useState(false);
   const [isSavedSuccess, setIsSavedSuccess] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
 
@@ -989,9 +990,10 @@ export const RecordAttendanceModal: React.FC<RecordAttendanceModalProps> = ({
     }
   }, []);
 
-  const handleSave = () => {
-    if (!session || isSavedSuccess) return;
+  const handleSave = async () => {
+    if (!session || isSavedSuccess || isSaving) return;
     setSaveError(null);
+    setIsSaving(true);
     const listToSave: Attendance[] = [];
 
     Object.entries(records).forEach(([studentId, item]: [string, StudentAttendanceRecord]) => {
@@ -1018,19 +1020,18 @@ export const RecordAttendanceModal: React.FC<RecordAttendanceModalProps> = ({
     });
 
     try {
-      // Save attendance first so partial failure never marks session completed without attendance
-      db.saveAttendanceBatch(session.id, listToSave);
-
-      // Mark session as completed
       const firstRec = Object.values(records)[0] as StudentAttendanceRecord | undefined;
-      if (session.status !== 'completed' && session.status !== 'cancelled') {
-        db.saveSession({
-          ...session,
-          status: 'completed',
-          sessionUnits: firstRec?.sessionUnits || session.sessionUnits,
-          hours: firstRec?.hours || session.hours,
-        });
-      }
+      const updatedSession: Session =
+        session.status !== 'completed' && session.status !== 'cancelled'
+          ? {
+              ...session,
+              status: 'completed',
+              sessionUnits: firstRec?.sessionUnits || session.sessionUnits,
+              hours: firstRec?.hours || session.hours,
+            }
+          : session;
+
+      await db.commitAttendanceAndSessionAsync(updatedSession, listToSave);
 
       setIsSavedSuccess(true);
       triggerSuccessHaptic();
@@ -1052,6 +1053,8 @@ export const RecordAttendanceModal: React.FC<RecordAttendanceModalProps> = ({
             ? 'Failed to save attendance to device storage. Please free storage space and try again.'
             : 'تعذر حفظ سجل الحضور في ذاكرة الجهاز. يرجى تفريغ مساحة تخزين والمحاولة مرة أخرى.')
       );
+    } finally {
+      setIsSaving(false);
     }
   };
 
@@ -1070,7 +1073,7 @@ export const RecordAttendanceModal: React.FC<RecordAttendanceModalProps> = ({
     threshold: 45,
   });
 
-  const handleDirectPrivateConfirm = (result: PrivateClassIntakeResult) => {
+  const handleDirectPrivateConfirm = async (result: PrivateClassIntakeResult) => {
     if (!session || !privateStudent) return;
     const studentId = privateStudent.id;
     const finalStatus = result.attendanceStatus || 'present';
@@ -1101,15 +1104,17 @@ export const RecordAttendanceModal: React.FC<RecordAttendanceModalProps> = ({
       recordedAt: existingAtt?.recordedAt || new Date().toISOString(),
     };
 
-    db.saveAttendanceBatch(session.id, [record]);
-    db.saveSession({
-      ...session,
-      status: 'completed',
-      sessionUnits: isHourly ? undefined : result.sessionUnits,
-      hours: isHourly ? result.hours : undefined,
-      pricePerStudent: result.pricePerStudent,
-      notes: result.notes !== undefined ? result.notes : session.notes,
-    });
+    await db.commitAttendanceAndSessionAsync(
+      {
+        ...session,
+        status: 'completed',
+        sessionUnits: isHourly ? undefined : result.sessionUnits,
+        hours: isHourly ? result.hours : undefined,
+        pricePerStudent: result.pricePerStudent,
+        notes: result.notes !== undefined ? result.notes : session.notes,
+      },
+      [record]
+    );
 
     triggerSuccessHaptic();
     onSaveComplete();
@@ -1185,7 +1190,7 @@ export const RecordAttendanceModal: React.FC<RecordAttendanceModalProps> = ({
                 triggerLightHaptic();
                 handleSave();
               }}
-              disabled={isSavedSuccess || showRosterSkeleton}
+              disabled={isSaving || isSavedSuccess || showRosterSkeleton}
               className="btn-orange flex-1 cursor-pointer"
             >
               {isSavedSuccess ? (

@@ -28,6 +28,7 @@
     "@phosphor-icons/react": "^2.1.10",
     "@tailwindcss/vite": "^4.1.14",
     "@types/canvas-confetti": "^1.9.0",
+    "@types/sql.js": "^1.16.1",
     "@vitejs/plugin-react": "^5.0.4",
     "bidi-js": "^1.1.0",
     "canvas-confetti": "^1.9.4",
@@ -41,7 +42,8 @@
     "pdf-lib": "^1.17.1",
     "react": "^19.0.1",
     "react-dom": "^19.0.1",
-    "recharts": "^3.10.1"
+    "recharts": "^3.10.1",
+    "sql.js": "^1.17.0"
   },
   "devDependencies": {
     "@capacitor/cli": "^7.0.0",

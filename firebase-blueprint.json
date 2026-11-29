@@ -11,24 +11,71 @@
         "phone": { "type": "string" },
         "password_hash": { "type": "string" },
         "auth_token": { "type": "string" },
+        "active_tokens": { "type": "array" },
+        "active_refresh_token_hashes": { "type": "array" },
         "recovery_pin": { "type": "string" },
         "created_at": { "type": "string" },
         "updated_at": { "type": "string" }
       },
       "required": ["id", "email", "name", "auth_token"]
     },
+    "normalized_records": {
+      "title": "NormalizedSyncRecord",
+      "description": "Per-entity normalized record stored under users/{userId}/records/{entityType}__{entityId}",
+      "type": "object",
+      "properties": {
+        "entityType": { "type": "string" },
+        "entityId": { "type": "string" },
+        "deleted": { "type": "boolean" },
+        "deletedAt": { "type": "string" },
+        "clientUpdatedAt": { "type": "string" },
+        "updatedAt": { "type": "string" },
+        "serverSeq": { "type": "number" },
+        "data": { "type": "object" }
+      },
+      "required": ["entityType", "entityId", "deleted", "updatedAt", "serverSeq"]
+    },
+    "applied_ops": {
+      "title": "AppliedSyncOp",
+      "description": "Idempotency dedupe record stored under users/{userId}/applied_ops/{opId}",
+      "type": "object",
+      "properties": {
+        "opId": { "type": "string" },
+        "entityType": { "type": "string" },
+        "entityId": { "type": "string" },
+        "opType": { "type": "string" },
+        "serverSeq": { "type": "number" },
+        "appliedAt": { "type": "string" },
+        "clientTs": { "type": "string" }
+      },
+      "required": ["opId", "entityType", "entityId", "opType", "serverSeq", "appliedAt"]
+    },
+    "sync_state_meta": {
+      "title": "SyncStateMeta",
+      "description": "Per-user monotonic sequence and profile state stored at users/{userId}/sync_state/meta",
+      "type": "object",
+      "properties": {
+        "serverSeq": { "type": "number" },
+        "resetAllBefore": { "type": "string" },
+        "teacherProfile": { "type": "object" },
+        "migratedFromLegacyAt": { "type": "string" },
+        "updatedAt": { "type": "string" },
+        "version": { "type": "string" }
+      },
+      "required": ["serverSeq", "updatedAt"]
+    },
     "user_sync_stores": {
       "title": "UserSyncStore",
-      "description": "User cloud synchronization snapshot package",
+      "description": "Legacy snapshot store preserved for non-destructive backward migration",
       "type": "object",
       "properties": {
         "user_id": { "type": "string" },
         "version": { "type": "string" },
         "last_sync_time": { "type": "string" },
-        "data_package": { "type": "object" },
+        "storage_encoding": { "type": "string" },
         "updated_at": { "type": "string" }
       },
-      "required": ["user_id", "version", "last_sync_time", "data_package"]
+      "required": ["user_id", "version", "last_sync_time"]
     },
     "sync_audit_logs": {
       "title": "SyncAuditLog",
@@ -50,9 +97,21 @@
       "schema": "users",
       "description": "Teacher user account profiles"
     },
+    "/users/{userId}/records/{recordId}": {
+      "schema": "normalized_records",
+      "description": "Normalized per-entity records and tombstones"
+    },
+    "/users/{userId}/applied_ops/{opId}": {
+      "schema": "applied_ops",
+      "description": "Idempotent operation deduplication registry"
+    },
+    "/users/{userId}/sync_state/meta": {
+      "schema": "sync_state_meta",
+      "description": "Monotonic serverSeq, reset barrier, and teacher profile"
+    },
     "/user_sync_stores/{userId}": {
       "schema": "user_sync_stores",
-      "description": "Encrypted user cloud data package"
+      "description": "Legacy snapshot store preserved for non-destructive migration"
     },
     "/sync_audit_logs/{logId}": {
       "schema": "sync_audit_logs",
@@ -60,4 +119,3 @@
     }
   }
 }
-
